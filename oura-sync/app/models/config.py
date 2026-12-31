@@ -15,10 +15,20 @@ registered in DI, and each section is a factory reading its key from it (see
 from __future__ import annotations
 
 from datetime import date
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from app.models.resources import Resource
+from app.models.wear import WearStatus
 
 __all__ = [
     "bind_section",
@@ -35,6 +45,7 @@ __all__ = [
     "ServiceConfig",
     "SyncConfig",
     "TokenConfig",
+    "TwilioConfig",
     "WearConfig",
     "WebhookConfig",
     "bind_sections",
@@ -323,13 +334,86 @@ class WearConfig(_Section):
     # Evidence older than this cannot say what is happening now: the status
     # reads UNKNOWN until the ring syncs again.
     max_evidence_age_minutes: int = Field(default=60, ge=5, le=24 * 60)
+    # A removal (or put-on) is still recorded -- and alerted -- from evidence
+    # up to this old. Syncs come in batches a few times a day (the phone
+    # opening the Oura app on a schedule); data that took a while to reach
+    # Oura's API still shows a real removal. Never less than the above.
+    transition_max_age_minutes: int = Field(default=180, ge=5, le=24 * 60)
     # Consecutive non-wear time needed before calling the ring off. Shorter
     # runs are sensor gaps or a quick hand-wash. Rounded up to 5-minute slots.
     min_non_wear_minutes: int = Field(default=15, ge=5, le=24 * 60)
+    # Transitions that send an alert through the NotificationProvider (Twilio
+    # SMS): the removal by default. Add WORN to hear when it goes back on;
+    # empty turns alerts off.
+    alert_on: list[WearStatus] = Field(default_factory=lambda: [WearStatus.NOT_WORN])
+    # IANA zone alert times are written in. America/New_York reads EST in
+    # winter and EDT in summer.
+    alert_timezone: str = "America/New_York"
 
     @property
     def min_non_wear_slots(self) -> int:
         return -(-self.min_non_wear_minutes // 5)
+
+    @field_validator("alert_on")
+    @classmethod
+    def _definite_only(cls, value: list[WearStatus]) -> list[WearStatus]:
+        if WearStatus.UNKNOWN in value:
+            raise ValueError("alert_on takes WORN and NOT_WORN only; UNKNOWN is not a transition")
+        return list(dict.fromkeys(value))
+
+    @field_validator("alert_timezone")
+    @classmethod
+    def _known_zone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"alert_timezone must be an IANA zone such as America/New_York, got {value!r}") from exc
+        return value
+
+    @property
+    def alert_zone(self) -> ZoneInfo:
+        return ZoneInfo(self.alert_timezone)
+
+
+class TwilioConfig(_Section):
+    """`twilio`: SMS alerts through the Twilio API. Unset, alerts are not sent."""
+
+    account_sid: str | None = None
+    auth_token: SecretStr | None = None
+    # E.164, e.g. "+15551234567" -- a number on the Twilio account.
+    from_number: str | None = None
+    # E.164 recipients; each alert goes to every one.
+    to_numbers: list[str] = Field(default_factory=list)
+    request_timeout_seconds: int = Field(default=10, ge=1, le=60)
+
+    @field_validator("account_sid", "from_number")
+    @classmethod
+    def _blank_is_unset(cls, value: str | None) -> str | None:
+        return value.strip() or None if value is not None else None
+
+    @field_validator("to_numbers")
+    @classmethod
+    def _strip_numbers(cls, value: list[str]) -> list[str]:
+        return [number.strip() for number in value if number.strip()]
+
+    @model_validator(mode="after")
+    def _all_or_nothing(self) -> "TwilioConfig":
+        # Half a configuration is a typo, not a choice: fail at startup rather
+        # than discover it when the first alert silently goes nowhere.
+        given = {
+            "account_sid": self.account_sid,
+            "auth_token": self.auth_token,
+            "from_number": self.from_number,
+            "to_numbers": self.to_numbers,
+        }
+        missing = [key for key, value in given.items() if not value]
+        if 0 < len(missing) < len(given):
+            raise ValueError(f"twilio is partly configured; also set {', '.join(missing)}")
+        return self
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.account_sid and self.auth_token and self.from_number and self.to_numbers)
 
 
 class GatewayAuthConfig(_Section):
@@ -364,6 +448,7 @@ SECTIONS: dict[type[_Section], str] = {
     McpConfig: "mcp",
     SyncConfig: "sync",
     WearConfig: "wear",
+    TwilioConfig: "twilio",
     GatewayAuthConfig: "auth",
 }
 

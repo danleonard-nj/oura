@@ -220,6 +220,26 @@ class FakeWebhookRepository:
         return [r.model_dump(mode="python") for r in self.records][:limit]
 
 
+class FakeNotifier:
+    """A NotificationProvider that keeps what it was asked to send."""
+
+    def __init__(self, *, enabled: bool = True, failing: bool = False) -> None:
+        self.sent: list[str] = []
+        self._enabled = enabled
+        self.failing = failing
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    async def send(self, message: str) -> None:
+        from app.clients.notifications import NotificationError
+
+        if self.failing:
+            raise NotificationError("SMS not delivered to 1 of 1: ***0100: Twilio returned 503 (code None)")
+        self.sent.append(message)
+
+
 class FakeOAuthClient:
     """Issues predictable, rotating grants and counts refreshes."""
 

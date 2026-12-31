@@ -38,6 +38,9 @@ class AuditEvent(BaseModel):
     action: AuditAction
     account_id: str
     correlation_id: str
+    # Stamped by AuditService from the HTTP request; absent for background work.
+    remote_addr: str | None = None
+    forwarded_for: str | None = None
     status: str = "ok"
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
 

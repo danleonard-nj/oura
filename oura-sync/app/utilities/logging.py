@@ -133,7 +133,8 @@ def configure_logging(level: str = "INFO") -> None:
     # are transitive dependencies with the same problem, and their payloads
     # can contain URLs with query strings. APScheduler logs every run of
     # every job at INFO; its misfire and failure warnings still come through.
-    for noisy in ("httpx2", "urllib3", "requests", "pymongo", "apscheduler"):
+    # Twilio's client logs each request at INFO, recipients and body included.
+    for noisy in ("httpx2", "urllib3", "requests", "pymongo", "apscheduler", "twilio"):
         logging.getLogger(noisy).setLevel(max(logging.WARNING, root.level))
 
 

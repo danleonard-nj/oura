@@ -27,6 +27,7 @@ from pymongo import AsyncMongoClient
 from pymongo.asynchronous.database import AsyncDatabase
 from redis.asyncio import Redis
 
+from app.clients.notifications import NotificationProvider, TwilioNotificationProvider
 from app.clients.oauth_client import OuraOAuthClient
 from app.clients.oura_client import OuraApiClient, WebhookSubscriptionClient
 from app.models.config import (
@@ -46,6 +47,7 @@ from app.repositories.sync_state_repository import SyncStateRepository
 from app.repositories.token_repository import TokenRepository
 from app.repositories.wear_repository import WearRepository
 from app.repositories.webhook_repository import WebhookRepository
+from app.services.alert_service import AlertService
 from app.services.audit_service import AuditService
 from app.services.backfill_service import BackfillService
 from app.services.cache_service import CacheService
@@ -121,6 +123,7 @@ def _register_clients(services: ServiceCollection) -> None:
     services.add_singleton(OuraApiClient)
     services.add_singleton(OuraOAuthClient)
     services.add_singleton(WebhookSubscriptionClient)
+    services.add_singleton(NotificationProvider, TwilioNotificationProvider)
 
 
 def _register_repositories(services: ServiceCollection) -> None:
@@ -149,6 +152,7 @@ def _register_services(services: ServiceCollection) -> None:
     services.add_singleton(SyncService)
     services.add_singleton(BackfillService)
     services.add_singleton(HistoryService)
+    services.add_singleton(AlertService)
     services.add_singleton(WearService)
     services.add_singleton(JobScheduler)
 

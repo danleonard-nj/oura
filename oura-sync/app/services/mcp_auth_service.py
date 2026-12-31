@@ -81,6 +81,7 @@ class McpAuthService(OAuthAuthorizationServerProvider):
         self._config = mcp.oauth
         self._account_id = oura.account_id
         self._public_base_url = service.public_base_url
+        self._resource_url = f"{service.public_base_url}{mcp.path}"
         self._owner_password = (
             mcp.oauth.owner_password.get_secret_value()
             if mcp.oauth.owner_password
@@ -307,6 +308,7 @@ class McpAuthService(OAuthAuthorizationServerProvider):
             client_id=record["client_id"],
             scopes=record["scopes"],
             expires_at=int(record["expires_at"]) if record.get("expires_at") else None,
+            resource=record.get("resource"),
         )
 
     async def exchange_refresh_token(
@@ -325,7 +327,7 @@ class McpAuthService(OAuthAuthorizationServerProvider):
         return await self._issue_tokens(
             client_id=client.client_id,
             scopes=scopes or refresh_token.scopes,
-            resource=None,
+            resource=refresh_token.resource,
         )
 
     # ── Access tokens ─────────────────────────────────────────────────────
@@ -359,6 +361,9 @@ class McpAuthService(OAuthAuthorizationServerProvider):
         access_token = secrets.token_urlsafe(48)
         refresh_token = secrets.token_urlsafe(48)
         access_ttl = self._config.access_token_ttl_seconds
+        # MCPBlueprint rejects tokens with no resource. Clients may omit it, and
+        # refresh tokens stored before it was persisted do not carry one.
+        resource = resource or self._resource_url
 
         await self._repository.put_access_token(
             access_token,
@@ -375,6 +380,7 @@ class McpAuthService(OAuthAuthorizationServerProvider):
             {
                 "client_id": client_id,
                 "scopes": scopes,
+                "resource": resource,
                 # Whole seconds: RefreshToken.expires_at is typed int, and a
                 # fractional float fails model validation on the way back out.
                 "expires_at": int(now) + self._config.refresh_token_ttl_seconds,
