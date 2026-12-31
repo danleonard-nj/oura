@@ -4,17 +4,20 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
 
-from app.models.config import WearConfig
+from app.models.config import OuraConfig, WearConfig
 from app.models.errors import OuraAuthError, OuraRateLimitError, OuraUpstreamError
 from app.models.resources import Resource
 from app.models.wear import Confidence, WearStatus
 from app.repositories.record_repository import RecordRepository
 from app.repositories.wear_repository import WearRepository
+from app.services.alert_service import AlertService
 from app.services.wear_service import WearService
+from tests.conftest import FakeNotifier
 
 #: The activity day of 2026-10-07 starts at 04:00 EDT, 08:00 UTC.
 DAY_START = datetime(2026, 10, 7, 8, tzinfo=UTC)
 SLOT = timedelta(minutes=5)
+OURA = OuraConfig(client_id="x", client_secret="y", redirect_uri="https://oura.test/cb")
 
 
 def at_slot(n: int) -> datetime:
@@ -60,12 +63,16 @@ class StubOura:
         return Fetch(self.activity if resource is Resource.DAILY_ACTIVITY else self.heart_rate)
 
 
-def service(database, oura, **config) -> WearService:
+def service(database, oura, notifier=None, **config) -> WearService:
+    repository = WearRepository(database)
+    wear_config = WearConfig(**config)
+    alerts = AlertService(notifier or FakeNotifier(), repository, wear_config, OURA)  # type: ignore[arg-type]
     return WearService(
         oura,  # type: ignore[arg-type]
         RecordRepository(database),
-        WearRepository(database),
-        WearConfig(**config),
+        repository,
+        alerts,
+        wear_config,
     )
 
 
@@ -95,11 +102,12 @@ async def test_a_removal_and_a_replacement_are_each_recorded_once_at_evidence_ti
     assert state.status is WearStatus.WORN
     assert state.since == at_slot(108)
 
+    # Worn from the start of the data is where the timeline begins, not a change.
     assert transitions(database) == [
-        ("WORN", DAY_START),
         ("NOT_WORN", at_slot(100)),
         ("WORN", at_slot(108)),
     ]
+    assert all(t["live"] for t in database["wear_transitions"].documents)
 
 
 async def test_repeated_polls_on_the_same_evidence_change_nothing(database):
@@ -126,7 +134,7 @@ async def test_a_flicker_through_unknown_does_not_record_a_transition(database):
     oura.activity = [activity("1" * 100 + "0" + "1" * 2)]
     assert (await wear.poll(now=at_slot(103))).status is WearStatus.WORN
 
-    assert transitions(database) == [("WORN", DAY_START)]
+    assert transitions(database) == []
 
 
 async def test_heart_rate_after_the_activity_data_puts_the_ring_back_on(database):
@@ -142,6 +150,98 @@ async def test_heart_rate_after_the_activity_data_puts_the_ring_back_on(database
     assert state.status is WearStatus.WORN
     assert state.since == at_slot(114)
     assert state.source == ["heartrate"]
+
+
+async def test_a_put_on_seen_first_in_heart_rate_is_re_timed_when_activity_catches_up(database):
+    oura = StubOura()
+    wear = service(database, oura)
+    oura.activity = [activity("1" * 100)]
+    await wear.poll(now=at_slot(100))
+    oura.activity = [activity("1" * 100 + "0" * 12)]
+    await wear.poll(now=at_slot(112))
+    oura.heart_rate = [pulse(at_slot(114))]
+    await wear.poll(now=at_slot(115))
+    assert transitions(database) == [("NOT_WORN", at_slot(100)), ("WORN", at_slot(114))]
+
+    # The activity data now shows the ring went on at the start of slot 112.
+    oura.activity = [activity("1" * 100 + "0" * 12 + "1" * 4)]
+    await wear.poll(now=at_slot(117))
+
+    assert transitions(database) == [("NOT_WORN", at_slot(100)), ("WORN", at_slot(112))]
+
+
+# ── Changes between syncs ─────────────────────────────────────────────────
+# The phone syncs the ring a few times a day, so a removal can start and end
+# between two polls that both see the ring worn.
+
+
+async def test_a_removal_over_before_the_next_sync_is_still_recorded(database):
+    oura = StubOura()
+    wear = service(database, oura)
+    oura.activity = [activity("1" * 100)]
+    await wear.poll(now=at_slot(100))
+
+    # Off 40 minutes at slot 100, back on for an hour and a half by the next sync.
+    oura.activity = [activity("1" * 100 + "0" * 8 + "1" * 20)]
+    state = await wear.poll(now=at_slot(128))
+
+    assert state.status is WearStatus.WORN
+    assert transitions(database) == [("NOT_WORN", at_slot(100)), ("WORN", at_slot(108))]
+    removal, put_on = database["wear_transitions"].documents
+    assert (removal["live"], removal["previous"], removal["source"]) == (False, "WORN", "daily_activity")
+    assert (put_on["live"], put_on["previous_at"]) == (True, at_slot(100))
+
+    history = await wear.history(DAY_START, at_slot(128), now=at_slot(128))
+    assert [(t.status, t.live) for t in history.transitions] == [
+        (WearStatus.NOT_WORN, False),
+        (WearStatus.WORN, True),
+    ]
+
+
+async def test_several_removals_in_one_sync_are_each_recorded_once(database):
+    oura = StubOura()
+    wear = service(database, oura)
+    day = "1" * 50 + "0" * 6 + "1" * 30 + "00" + "1" * 20 + "0" * 10 + "1" * 10
+    oura.activity = [activity("1" * 50)]
+    await wear.poll(now=at_slot(50))
+
+    oura.activity = [activity(day)]
+    for slot in (len(day), len(day) + 1, len(day) + 2):
+        await wear.poll(now=at_slot(slot))
+
+    # The 10-minute blip at slot 86 is under the threshold: not a removal.
+    assert transitions(database) == [
+        ("NOT_WORN", at_slot(50)),
+        ("WORN", at_slot(56)),
+        ("NOT_WORN", at_slot(108)),
+        ("WORN", at_slot(118)),
+    ]
+
+
+async def test_a_restarted_service_does_not_re_record_or_re_alert(database):
+    notifier = FakeNotifier()
+    oura = StubOura()
+    oura.activity = [activity("1" * 100)]
+    await service(database, oura, notifier).poll(now=at_slot(100))
+    oura.activity = [activity("1" * 100 + "0" * 8)]
+    await service(database, oura, notifier).poll(now=at_slot(108))
+
+    # A new pod: a new service over the same database, the same evidence.
+    await service(database, oura, notifier).poll(now=at_slot(109))
+
+    assert transitions(database) == [("NOT_WORN", at_slot(100))]
+    assert len(notifier.sent) == 1
+
+
+async def test_the_first_poll_records_the_lookback_without_alerting(database):
+    notifier = FakeNotifier()
+    oura = StubOura()
+    oura.activity = [activity("1" * 50 + "0" * 6 + "1" * 30 + "0" * 6)]
+
+    await service(database, oura, notifier).poll(now=at_slot(92))
+
+    assert transitions(database) == [("NOT_WORN", at_slot(50)), ("WORN", at_slot(56)), ("NOT_WORN", at_slot(86))]
+    assert notifier.sent == []
 
 
 # ── Midnight and the 04:00 activity day ───────────────────────────────────
@@ -163,14 +263,14 @@ async def test_a_removal_before_4am_carries_into_the_next_activity_day(database)
     assert state.since == at_slot(282)
 
 
-async def test_the_activity_fetch_covers_tomorrow_because_end_date_is_exclusive(database):
+async def test_the_activity_fetch_covers_tomorrow_for_timezones_ahead_of_utc(database):
     oura = StubOura()
     wear = service(database, oura, lookback_days=3)
 
     await wear.poll(now=datetime(2026, 10, 9, 23, 30, tzinfo=UTC))
 
     (activity_call,) = [c for c in oura.calls if c[0] is Resource.DAILY_ACTIVITY]
-    assert activity_call[1:] == (date(2026, 10, 6), date(2026, 10, 11))
+    assert activity_call[1:] == (date(2026, 10, 6), date(2026, 10, 10))
 
 
 # ── Stale and delayed data ────────────────────────────────────────────────

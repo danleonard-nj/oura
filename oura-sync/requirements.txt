@@ -1,9 +1,11 @@
 # Private feed (py-packages); the Dockerfile adds it as an extra index.
 # The `mcp` extra brings in the MCP SDK that framework.mcp.MCPBlueprint serves.
-framework[mcp]==6.2.0
-
+framework[mcp]==6.3.5
 hypercorn>=0.14
 apscheduler>=3.11,<4
+twilio>=9.11,<10
+# IANA zones for zoneinfo; the slim base image does not reliably ship them.
+tzdata
 httpx2>=2.5
 pymongo>=4.9
 redis>=5.0

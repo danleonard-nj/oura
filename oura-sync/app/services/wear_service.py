@@ -4,8 +4,10 @@ Every `wear.poll_interval_minutes` (15 by default, run by `JobScheduler`)
 it reads the last few
 activity days and a few hours of heart rate from Oura, stores each day's
 5-minute classification in `wear_days`, judges the current status from
-everything stored (`wear_detection.assess`), and records changes between
-WORN and NOT_WORN in `wear_transitions`.
+everything stored (`wear_detection.assess`), and records every change
+between WORN and NOT_WORN the stored timeline shows (`wear_detection.changes`)
+in `wear_transitions` -- including ones that were already over by the time
+their data synced, which are kept as history but never alerted.
 
 **This is not live device status.** Oura's API only has what the ring last
 synced through the phone, which can be minutes or hours ago. The judgement
@@ -27,8 +29,9 @@ it missed; `backfill()` derives older days from the record archive (which
 `BackfillService` fills back to the first ring) without calling Oura.
 
 **Activity days.** Oura's activity day runs 04:00 to 04:00 local time and
-`daily_activity` treats `end_date` as exclusive (verified against the live
-API), so the fetch asks for a day beyond tomorrow; slots are placed by each
+the fetch runs through tomorrow, since a timezone ahead of UTC is already on
+it (`OuraApiClient` makes `daily_activity`'s exclusive `end_date` inclusive);
+slots are placed by each
 day's own offset-carrying `timestamp`, so local midnight and the 04:00
 boundary need no special handling.
 """
@@ -41,6 +44,7 @@ from typing import Any
 from app.models.config import WearConfig
 from app.models.dates import DateRange
 from app.models.errors import OuraError
+from app.services.alert_service import AlertService
 from app.services.history_service import parse_bound
 from app.models.resources import Resource
 from app.models.wear import (
@@ -57,8 +61,11 @@ from app.services.oura_service import OuraService
 from app.services.wear_detection import (
     ACTIVITY,
     HEART_RATE,
+    Assessment,
+    Change,
     activity_timeline,
     assess,
+    changes,
     parse_instant,
     smooth,
 )
@@ -69,7 +76,6 @@ logger = get_logger(__name__)
 #: Activity days are 24 h (23 or 25 across DST); this much margin either side
 #: of a window catches every day that overlaps it.
 DAY_MARGIN = timedelta(days=2)
-DEFINITE = (WearStatus.WORN, WearStatus.NOT_WORN)
 #: The history window when `since` is not given.
 DEFAULT_HISTORY_DAYS = 7
 
@@ -80,21 +86,25 @@ class WearService:
         oura: OuraService,
         records: RecordRepository,
         repository: WearRepository,
+        alerts: AlertService,
         config: WearConfig,
     ) -> None:
         self._oura = oura
         self._records = records
         self._repository = repository
+        self._alerts = alerts
+        self._alert_on = set(config.alert_on)
         self._account_id = oura.account_id
         self._lookback_days = config.lookback_days
         self._heart_rate_window = timedelta(hours=config.heart_rate_lookback_hours)
         self._max_age = timedelta(minutes=config.max_evidence_age_minutes)
+        self._transition_max_age = max(self._max_age, timedelta(minutes=config.transition_max_age_minutes))
         self._min_slots = config.min_non_wear_slots
 
     # ── Polling ───────────────────────────────────────────────────────────
 
     async def poll(self, now: datetime | None = None) -> WearState:
-        """Fetch fresh evidence, store it, and update the judgement. Idempotent."""
+        """Fetch fresh evidence, store it, update the judgement, and send any alerts. Idempotent."""
         now = now or datetime.now(UTC)
         previous = await self._repository.get_status(self._account_id) or {}
         errors: dict[str, str] = {}
@@ -121,14 +131,16 @@ class WearService:
             since=now - timedelta(days=self._lookback_days) - DAY_MARGIN,
             until=now,
         )
-        result = assess(
-            activity_timeline(days),
-            heart_rate,
-            now,
-            min_slots=self._min_slots,
-            max_age=self._max_age,
-            heart_rate_checked=HEART_RATE not in errors,
-        )
+        timeline = activity_timeline(days)
+        judge = dict(min_slots=self._min_slots, heart_rate_checked=HEART_RATE not in errors)
+        # Two readings of the same evidence: `result` is what the ring is doing
+        # now, so it goes UNKNOWN as soon as the evidence is an hour old.
+        # `settled` is what the evidence says is the latest state, and a
+        # removal it shows stays true however late the sync that delivered it
+        # -- so it decides which change is live (and alerts), up to
+        # `transition_max_age`.
+        result = assess(timeline, heart_rate, now, max_age=self._max_age, **judge)
+        settled = assess(timeline, heart_rate, now, max_age=self._transition_max_age, **judge)
 
         last_error = "; ".join(f"{source}: {message}" for source, message in errors.items()) or None
         self._log_errors(errors, previous.get("last_error"))
@@ -153,31 +165,111 @@ class WearService:
                 extra={"from": previous.get("status"), "to": result.status.value, "reason": result.reason},
             )
 
-        if result.status in DEFINITE and result.status.value != previous.get("definite_status"):
-            at = result.since or result.latest_evidence_at
-            fields["definite_status"] = result.status.value
-            fields["definite_since"] = at
-            new = await self._repository.record_transition(
-                self._account_id,
-                status=result.status.value,
-                at=at,
-                previous=previous.get("definite_status"),
-                detected_at=now,
-                confidence=result.confidence.value,
-            )
-            if new:
-                logger.info(
-                    "ring removed" if result.status is WearStatus.NOT_WORN else "ring put on",
-                    extra={"at": at.isoformat(), "confidence": result.confidence.value},
-                )
-
         await self._repository.set_status(self._account_id, **fields)
+        await self._record_changes(
+            changes(timeline, heart_rate, now, min_slots=self._min_slots),
+            settled,
+            now,
+            # Nothing has been judged before, so nothing has changed: the
+            # first poll records what the evidence shows, but texts nothing.
+            first=not previous,
+        )
+        # Also retries alerts an earlier poll could not deliver.
+        await self._alerts.send_pending(now)
         return self._state(await self._repository.get_status(self._account_id), now)
 
+    async def _record_changes(self, found: list[Change], settled: Assessment, now: datetime, *, first: bool) -> None:
+        """Store each change the evidence shows that is not stored yet, and mark which to alert.
+
+        Every poll re-reads the lookback window, so each change is found again
+        and again; it is stored once. Stored transitions alternate between
+        WORN and NOT_WORN, which is what tells a known change from a new one:
+
+        * the same status as the stored transition before it -- that period
+          is already on record;
+        * the same status as the stored transition after it -- the same
+          period, now seen to start earlier (a put-on first seen in heart
+          rate, which activity data later places at the slot it began), so
+          the stored one moves back;
+        * otherwise, new.
+
+        Only the newest change, while `settled` still agrees it is the current
+        state, is `live`, and only a live change alerts. One that was already
+        over when its data arrived -- the ring off and back on between two
+        syncs -- is reconstructed: kept in the history, never texted. A put-on
+        alerts only if the removal before it did, and resolves that removal's
+        alert, so a text that has not gone yet never goes.
+        """
+        if not found:
+            return
+
+        start = found[0].at
+        stored = [
+            t
+            for t in await self._repository.transitions(self._account_id, since=start, until=max(now, found[-1].at))
+            if _utc(t["at"]) > start
+        ]
+        if before := await self._repository.last_transition(self._account_id, through=start):
+            stored.insert(0, before)
+
+        for change in found:
+            prior = next((t for t in reversed(stored) if _utc(t["at"]) <= change.at), None)
+            later = next((t for t in stored if _utc(t["at"]) > change.at), None)
+
+            if prior is not None and prior["status"] == change.status:
+                continue
+            if later is not None and later["status"] == change.status:
+                await self._repository.move_transition(
+                    self._account_id, status=change.status.value, at=later["at"], to=change.at
+                )
+                logger.info(
+                    "wear transition re-timed from newer evidence",
+                    extra={"status": change.status.value, "from": _utc(later["at"]).isoformat(), "to": change.at.isoformat()},
+                )
+                later["at"] = change.at
+                continue
+
+            live = change is found[-1] and settled.status is change.status
+            alert = (
+                not first
+                and live
+                and change.status in self._alert_on
+                and (change.status is WearStatus.NOT_WORN or bool(prior and prior.get("alert")))
+            )
+            document = {
+                "previous": change.previous.value,
+                "previous_at": change.previous_at,
+                "detected_at": now,
+                "confidence": (settled.confidence if live else change.confidence).value,
+                "source": change.source,
+                "live": live,
+                "alert": alert,
+            }
+            if not await self._repository.record_transition(
+                self._account_id, status=change.status.value, at=change.at, **document
+            ):
+                continue
+
+            position = stored.index(later) if later is not None else len(stored)
+            stored.insert(position, {"status": change.status.value, "at": change.at, **document})
+            logger.info(
+                "ring removed" if change.status is WearStatus.NOT_WORN else "ring put on",
+                extra={
+                    "at": change.at.isoformat(),
+                    "live": live,
+                    "delay_minutes": round((now - change.at).total_seconds() / 60),
+                },
+            )
+            if prior is not None and prior.get("alert") and not prior.get("resolved_at"):
+                await self._repository.update_transition(
+                    self._account_id, status=prior["status"], at=prior["at"], resolved_at=now
+                )
+                prior["resolved_at"] = now
+
     async def _fetch_activity(self, today: date) -> list[dict[str, Any]]:
-        # `end_date` is exclusive for daily_activity, and a timezone ahead of
-        # UTC is already on tomorrow's activity day -- hence today + 2.
-        window = DateRange(start=today - timedelta(days=self._lookback_days), end=today + timedelta(days=2))
+        # A timezone ahead of UTC is already on tomorrow's activity day --
+        # hence today + 1 (inclusive; the client adjusts for Oura's end_date).
+        window = DateRange(start=today - timedelta(days=self._lookback_days), end=today + timedelta(days=1))
         fetch = await self._oura.get_records(Resource.DAILY_ACTIVITY, window, use_cache=False)
         records = fetch.records if isinstance(fetch.records, list) else [fetch.records]
         return [r for r in records if isinstance(r, dict)]
@@ -247,6 +339,8 @@ class WearService:
                 at=_utc(t["at"]),
                 detected_at=_utc(t["detected_at"]),
                 confidence=Confidence(t["confidence"]),
+                live=t.get("live"),
+                source=t.get("source"),
             )
             for t in await self._repository.transitions(self._account_id, since=since, until=until)
         ]

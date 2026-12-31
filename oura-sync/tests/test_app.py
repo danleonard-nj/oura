@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from starlette.testclient import TestClient
 
+from app.clients.notifications import NotificationProvider, TwilioNotificationProvider
 from app.clients.oura_client import OuraApiClient, WebhookSubscriptionClient
 from app.models.resources import Resource
 from app.repositories.audit_repository import AuditRepository
@@ -32,6 +33,7 @@ from app.repositories.webhook_repository import WebhookRepository
 from tests.conftest import (
     FakeAuditRepository,
     FakeDatabase,
+    FakeNotifier,
     FakeRedis,
     FakeRequestLogRepository,
     FakeTokenRepository,
@@ -164,6 +166,8 @@ def running_app(config, fakes, monkeypatch, tmp_path):
         services.add_singleton(
             WebhookSubscriptionClient, factory=lambda _: fakes["subscriptions"]
         )
+        if "notifier" in fakes:
+            services.add_singleton(NotificationProvider, factory=lambda _: fakes["notifier"])
         return create_provider(services)
 
     monkeypatch.setattr(app_module, "create_provider", create_provider_with_fakes)
@@ -609,6 +613,20 @@ def test_clear_cache_reports_failures_when_redis_is_down(client, fakes):
     cleared = call_tool(client, "oura_clear_cache", {"resources": ["daily_sleep"]})
 
     assert cleared["result"]["structuredContent"] == {"cleared": [], "failed": ["daily_sleep"]}
+
+
+def test_audited_tool_calls_record_the_actual_ip(client, fakes):
+    initialize(client)
+    for address in ("203.0.113.7", "203.0.113.8"):
+        client.headers["x-forwarded-for"] = address
+        rpc(client, "tools/call", {
+            "name": "oura_sleep",
+            "arguments": {"start_date": "2026-09-01", "end_date": "2026-09-02"},
+        }, request_id=2)
+
+    invocations = [e for e in fakes["audit"].events if e.action.value == "tool_invoked"]
+    assert [e.forwarded_for for e in invocations] == ["203.0.113.7", "203.0.113.8"]
+    assert {e.remote_addr for e in invocations} == {"testclient"}
 
 
 def test_a_tool_call_is_audited(client, fakes):
@@ -1240,7 +1258,8 @@ def test_a_wear_poll_is_reported_by_the_route_and_the_tool(gateway_client, fakes
 
     intervals = call_tool(gateway_client, "oura_wear_intervals")["result"]["structuredContent"]
     assert [i["status"] for i in intervals["intervals"]] == ["WORN"]
-    assert [t["status"] for t in intervals["transitions"]] == ["WORN"]
+    # Worn throughout: where the data begins is not a change.
+    assert intervals["transitions"] == []
 
 
 def test_wear_history_reports_a_bad_bound(gateway_client):
@@ -1275,3 +1294,33 @@ def test_the_wear_poller_runs_when_the_app_starts(config, fakes, monkeypatch, tm
     (status,) = fakes["database"]["wear_status"].documents
     assert status["status"] == "WORN"
     assert any(k.startswith("oura:wear:schedule:default:") for k in fakes["redis"].store)
+
+
+def test_a_test_alert_is_refused_while_twilio_is_unconfigured(gateway_client):
+    response = gateway_client.post("/internal/wear/test-alert", headers=GATEWAY_AUTH)
+
+    assert response.status_code == 409
+    assert "twilio" in response.json()["detail"]
+
+
+def test_a_test_alert_goes_through_the_provider_di_supplies(config, fakes, monkeypatch, tmp_path):
+    import app.utilities.auth as auth_module
+
+    monkeypatch.setattr(auth_module, "verify_bearer_token", lambda *_args, **_kwargs: {})
+    fakes["notifier"] = FakeNotifier()
+    gateway_config = config.replace("auth", tenant_id="tenant", audiences=["api://oura-sync"])
+    with running_app(gateway_config, fakes, monkeypatch, tmp_path) as test_client:
+        response = test_client.post("/internal/wear/test-alert", headers=GATEWAY_AUTH)
+
+    assert response.status_code == 200
+    assert fakes["notifier"].sent == ["Oura: test alert from oura-sync. Ring alerts will arrive like this."]
+
+
+def test_the_notification_provider_is_twilio():
+    from app.models.config import TwilioConfig
+    from app.utilities.provider import build_services, create_provider
+
+    services = build_services()
+    services.add_singleton(TwilioConfig, factory=lambda _: TwilioConfig())
+
+    assert isinstance(create_provider(services).resolve(NotificationProvider), TwilioNotificationProvider)
