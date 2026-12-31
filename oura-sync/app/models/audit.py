@@ -18,6 +18,8 @@ class AuditAction(StrEnum):
     WEBHOOK_REJECTED = "webhook_rejected"
     OAUTH_AUTHORIZE = "oauth_authorize"
     OAUTH_CALLBACK = "oauth_callback"
+    # An MCP client's authorization with us, not ours with Oura.
+    MCP_OAUTH = "mcp_oauth"
 
 
 class CacheStatus(StrEnum):

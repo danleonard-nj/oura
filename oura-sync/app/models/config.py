@@ -17,6 +17,7 @@ from __future__ import annotations
 from datetime import date
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from framework.mcp.oauth import OwnerOAuthOptions
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -207,7 +208,7 @@ class McpOAuthConfig(_Section):
 
     # Typed on the consent screen to approve an authorization. Leave unset to
     # run with bearer-key auth only. Compared directly, so its entropy is its
-    # strength -- generate it like an API key.
+    # strength -- generate it like an API key, at least 32 characters.
     owner_password: SecretStr | None = None
     access_token_ttl_seconds: int = Field(default=3600, ge=300, le=86400)
     refresh_token_ttl_seconds: int = Field(default=2592000, ge=3600)
@@ -220,6 +221,16 @@ class McpOAuthConfig(_Section):
     def enabled(self) -> bool:
         """Without an owner password nothing could ever be approved."""
         return self.owner_password is not None
+
+    def options(self) -> OwnerOAuthOptions:
+        return OwnerOAuthOptions(
+            access_token_ttl=self.access_token_ttl_seconds,
+            refresh_token_ttl=self.refresh_token_ttl_seconds,
+            authorization_code_ttl=self.authorization_code_ttl_seconds,
+            consent_ttl=self.consent_ttl_seconds,
+            consent_max_attempts=self.consent_max_attempts,
+            consent_lockout=self.consent_lockout_seconds,
+        )
 
 
 class McpConfig(_Section):

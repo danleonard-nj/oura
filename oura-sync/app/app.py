@@ -46,6 +46,7 @@ from quart import Quart
 from redis.asyncio import Redis
 
 from app.mcp.app import create_mcp_blueprint
+from app.mcp.oauth import create_mcp_oauth_blueprint
 from app.models.config import (
     CacheConfig,
     GatewayAuthConfig,
@@ -57,7 +58,6 @@ from app.models.config import (
 )
 from app.routes import (
     create_admin_blueprint,
-    create_consent_blueprint,
     create_health_blueprint,
     create_oauth_blueprint,
     create_sync_blueprint,
@@ -100,10 +100,14 @@ def create_app() -> Quart:
         create_webhooks_blueprint(injector),
         create_sync_blueprint(injector),
         create_wear_blueprint(injector),
-        create_consent_blueprint(injector),
     ):
         app.register_blueprint(blueprint)
-    app.register_blueprint(create_mcp_blueprint(mcp, service, provider))
+
+    mcp_oauth = None
+    if mcp.oauth.enabled:
+        mcp_oauth = create_mcp_oauth_blueprint(mcp, service, provider)
+        app.register_blueprint(mcp_oauth)
+    app.register_blueprint(create_mcp_blueprint(mcp, service, provider, mcp_oauth))
 
     @app.before_serving
     async def startup() -> None:

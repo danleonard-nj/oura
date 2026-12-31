@@ -21,10 +21,12 @@ from datetime import UTC, datetime
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from framework.mcp.oauth import InMemoryOAuthStore, OAuthStore
 from starlette.testclient import TestClient
 
 from app.clients.notifications import NotificationProvider, TwilioNotificationProvider
 from app.clients.oura_client import OuraApiClient, WebhookSubscriptionClient
+from app.models.audit import AuditAction
 from app.models.resources import Resource
 from app.repositories.audit_repository import AuditRepository
 from app.repositories.request_log_repository import RequestLogRepository
@@ -135,6 +137,7 @@ def fakes(stub_client):
         "oura": stub_client,
         "subscriptions": StubSubscriptions(),
         "database": FakeDatabase(),
+        "oauth": InMemoryOAuthStore(),
     }
 
 
@@ -158,6 +161,7 @@ def running_app(config, fakes, monkeypatch, tmp_path):
         services.add_singleton(AsyncMongoClient, factory=lambda _: fakes["mongo"])
         services.add_singleton(AsyncDatabase, factory=lambda _: fakes["database"])
         services.add_singleton(Redis, factory=lambda _: fakes["redis"])
+        services.add_singleton(OAuthStore, factory=lambda _: fakes["oauth"])
         services.add_singleton(TokenRepository, factory=lambda _: fakes["tokens"])
         services.add_singleton(AuditRepository, factory=lambda _: fakes["audit"])
         services.add_singleton(RequestLogRepository, factory=lambda _: fakes["requests"])
@@ -1053,7 +1057,7 @@ def test_resource_history_reports_a_bad_date_as_a_tool_error(client):
 
 # ── MCP OAuth over HTTP ───────────────────────────────────────────────────
 
-OWNER_PASSWORD = "owner-secret-for-tests"
+OWNER_PASSWORD = "owner-secret-for-tests-at-least-32-chars"
 CLIENT_REDIRECT = "https://client.example/callback"
 
 
@@ -1090,7 +1094,8 @@ def test_the_api_key_still_works_with_oauth_enabled(oauth_client):
     initialize(oauth_client)
 
 
-def test_an_oauth_client_can_authorize_and_call_mcp(oauth_client):
+def authorize_client(oauth_client) -> tuple[str, dict]:
+    """Register, approve and exchange; returns the client id and its tokens."""
     registration = oauth_client.post(
         "/register",
         json={
@@ -1150,9 +1155,11 @@ def test_an_oauth_client_can_authorize_and_call_mcp(oauth_client):
         },
     )
     assert token.status_code == 200, token.text
-    access_token = token.json()["access_token"]
+    return client_id, token.json()
 
-    response = oauth_client.post(
+
+def ping_mcp(oauth_client, access_token: str):
+    return oauth_client.post(
         "/mcp",
         json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
         headers={
@@ -1161,10 +1168,74 @@ def test_an_oauth_client_can_authorize_and_call_mcp(oauth_client):
             "Host": HOST,
         },
     )
+
+
+def refresh_tokens(oauth_client, client_id: str, refresh_token: str):
+    return oauth_client.post(
+        "/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+        },
+    )
+
+
+def test_an_oauth_client_can_authorize_and_call_mcp(oauth_client):
+    _, tokens = authorize_client(oauth_client)
+
+    response = ping_mcp(oauth_client, tokens["access_token"])
+
     assert response.status_code == 200, response.text
 
 
-def test_a_wrong_owner_password_does_not_issue_a_code(oauth_client):
+def test_refreshed_tokens_are_accepted_by_mcp(oauth_client):
+    """Refreshed tokens once lost their resource, so every refresh logged the client out."""
+    client_id, tokens = authorize_client(oauth_client)
+
+    for _ in range(2):
+        refreshed = refresh_tokens(oauth_client, client_id, tokens["refresh_token"])
+        assert refreshed.status_code == 200, refreshed.text
+        tokens = refreshed.json()
+
+        response = ping_mcp(oauth_client, tokens["access_token"])
+        assert response.status_code == 200, response.text
+
+
+def test_reusing_a_rotated_refresh_token_revokes_the_connection(oauth_client, fakes):
+    client_id, tokens = authorize_client(oauth_client)
+    current = refresh_tokens(oauth_client, client_id, tokens["refresh_token"]).json()
+
+    reused = refresh_tokens(oauth_client, client_id, tokens["refresh_token"])
+
+    assert reused.status_code == 400
+    assert ping_mcp(oauth_client, current["access_token"]).status_code == 401
+    event = mcp_oauth_events(fakes)[-1]
+    assert (event.status, event.detail["event"]) == ("rejected", "refresh_token_reused")
+
+
+def mcp_oauth_events(fakes) -> list:
+    return [e for e in fakes["audit"].events if e.action is AuditAction.MCP_OAUTH]
+
+
+def test_consent_is_audited_without_secrets(oauth_client, fakes):
+    _, tokens = authorize_client(oauth_client)
+
+    [event] = mcp_oauth_events(fakes)
+
+    assert (event.status, event.detail["event"]) == ("ok", "consent_granted")
+    dumped = event.model_dump_json()
+    assert OWNER_PASSWORD not in dumped
+    assert tokens["access_token"] not in dumped
+    assert tokens["refresh_token"] not in dumped
+
+
+def test_oauth_routes_are_absent_without_an_owner_password(client):
+    assert client.get("/consent").status_code == 404
+    assert client.get("/.well-known/oauth-authorization-server").status_code == 404
+
+
+def test_a_wrong_owner_password_does_not_issue_a_code(oauth_client, fakes):
     registration = oauth_client.post(
         "/register",
         json={
@@ -1195,6 +1266,8 @@ def test_a_wrong_owner_password_does_not_issue_a_code(oauth_client):
 
     assert response.status_code == 401
     assert "location" not in response.headers
+    [event] = mcp_oauth_events(fakes)
+    assert (event.status, event.detail["event"]) == ("rejected", "consent_rejected")
 
 
 def test_the_scheduler_runs_a_sync_when_the_app_starts(config, fakes, monkeypatch, tmp_path):
