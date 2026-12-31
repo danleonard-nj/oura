@@ -73,7 +73,7 @@ route, with the blueprint's own bearer/OAuth auth in front of it.
 | `/oauth/authorize`, `/oauth/callback`          | Our OAuth2 flow **as a client of Oura**     | `state` nonce                              |
 | `/authorize`, `/token`, `/register`, `/revoke` | Us **as an OAuth2 server** for MCP clients  | PKCE, DCR, consent                         |
 | `/.well-known/oauth-*`                         | OAuth discovery metadata                    | none (public by design)                    |
-| `/consent`                                     | Approval screen for an MCP authorization    | `mcp.oauth.owner_password`                 |
+| `/consent`                                     | Approval screen, via `OwnerOAuthBlueprint`  | `mcp.oauth.owner_password`                 |
 | `/webhooks/oura`                               | Oura webhooks                               | Oura challenge + HMAC signature            |
 | `/api/*` (the rest)                            | Admin status, audit, request log, webhooks  | `Authorization: Bearer <mcp.api_key>`      |
 
@@ -89,16 +89,17 @@ app/
   clients/            OuraApiClient, WebhookSubscriptionClient, OuraOAuthClient,
                       NotificationProvider (protocol) + TwilioNotificationProvider
   services/           OuraService, TokenService, CacheService, OAuthService, AuditService,
-                      SummaryService, WebhookService, McpAuthService,
+                      SummaryService, WebhookService,
                       SnapshotService, SyncService, HistoryService, WearService,
                       AlertService, JobScheduler (APScheduler: sync, back-sync, wear poll)
                       (+ wear_detection, its pure rules)
-  repositories/       Mongo/Redis persistence: tokens, audit, oauth, webhooks,
+  repositories/       Mongo/Redis persistence: tokens, audit, webhooks,
                       request log, snapshots, wear
-  routes/             Quart blueprints: health, admin, oauth, webhooks, consent, sync,
+  routes/             Quart blueprints: health, admin, oauth, webhooks, sync,
                       wear, home
   mcp/
-    app.py            MCPServer + MCPBlueprint, endpoint auth (with_oauth / with_bearer)
+    app.py            MCPServer + MCPBlueprint, endpoint auth
+    oauth.py          authorization server for MCP clients (OwnerOAuthBlueprint)
     tools/            one module per area: summary, sleep, readiness, stress, activity,
                       heart, battery, profile, query, history, wear; common.py holds
                       the audited runner
@@ -162,7 +163,7 @@ tools/call
 Oura data in `oura_records` and `resource_snapshots` with its progress in
 `sync_state` (see [Snapshot sync](#snapshot-sync)), `wear_days`,
 `wear_status` and `wear_transitions` (see [Ring wear status](#ring-wear-status)), plus
-`oauth_clients` and `oauth_refresh_tokens` when MCP OAuth is on. The database
+`mcp_oauth_clients` and `mcp_oauth_refresh_tokens` when MCP OAuth is on. The database
 is still named `oura_mcp`, so nothing had to move when the services merged.
 
 **MCP tools still read Oura live.** The synced copy exists so data Oura
@@ -1330,7 +1331,8 @@ to a store lookup. Adding OAuth did not change the header path.
 
 ### Enabling it
 
-Set one secret:
+The authorization server is framework's `OwnerOAuthBlueprint`, wired in
+`app/mcp/oauth.py`. Set one secret, at least 32 characters:
 
 ```bash
 python -c "import secrets; print(secrets.token_urlsafe(48))"   # -> mcp.oauth.owner_password
@@ -1380,8 +1382,9 @@ still has to be approved on the consent screen.
 - Access tokens: opaque random values, 1 hour, in Redis, stored **hashed** —
   a database dump is not a set of working tokens.
 - Refresh tokens: 30 days, in Mongo so they survive a Redis flush, **rotated
-  on every use** and the old one deleted, the same single-use discipline Oura
-  applies to its own.
+  on every use**. Presenting one that was already rotated revokes every token
+  from that authorization, since either the client or a thief holds a copy.
+- Every token is bound to the `/mcp` URL, and `/mcp` refuses any that is not.
 - Authorization codes: 60 seconds, single-use via an atomic `GETDEL`, so a
   replay finds nothing on any replica.
 - Registered clients: Mongo, so a connector never has to re-register.
@@ -1393,7 +1396,9 @@ claims.
 Failed consent attempts are counted per authorization request and lock out
 after `mcp.oauth.consent_max_attempts`. The counter is keyed on the transaction,
 not the source IP — behind an ingress every request shares one address, so
-per-IP counting would lock out everyone at once or nobody.
+per-IP counting would lock out everyone at once or nobody. Because anyone can
+start new requests, 20 failures across all of them within the lockout window
+lock consent for everyone, for longer each time.
 
 ### Revoking access
 
@@ -1401,8 +1406,8 @@ per-IP counting would lock out everyone at once or nobody.
 curl -sX POST https://oura.dan-leonard.com/revoke -d "token=<access-or-refresh-token>"
 ```
 
-Or drop the client's record from `oauth_clients` and delete its refresh tokens
-from `oauth_refresh_tokens`. Rotating `mcp.oauth.owner_password` prevents new
+Or drop the client's record from `mcp_oauth_clients` and delete its refresh
+tokens from `mcp_oauth_refresh_tokens`. Rotating `mcp.oauth.owner_password` prevents new
 authorizations but does not revoke existing tokens.
 
 ## Migrating from oura-mcp + oura-sync
