@@ -15,6 +15,7 @@ from app.services.wear_detection import (
     SLOT,
     activity_timeline,
     assess,
+    changes,
     merge,
     slot_runs,
     smooth,
@@ -256,3 +257,60 @@ def test_samples_stamped_in_the_future_are_ignored():
     result = judge([record], [now + timedelta(hours=2)], now=now)
 
     assert result.status is WearStatus.NOT_WORN
+
+
+# ── Every change in the timeline ──────────────────────────────────────────
+
+
+def changes_in(days: list[dict], heart_rate: list[datetime] | None = None, now: datetime | None = None):
+    runs = activity_timeline(days)
+    now = now or (runs[-1].end if runs else datetime(2026, 10, 7, 12, tzinfo=UTC))
+    return [(c.status, c.at, c.source) for c in changes(runs, heart_rate or [], now, min_slots=MIN_SLOTS)]
+
+
+def test_the_first_period_is_not_a_change():
+    assert changes_in([day("2026-10-07", "1" * 50)]) == []
+
+
+def test_a_removal_and_put_on_mid_timeline_are_both_changes():
+    record = day("2026-10-07", "1" * 50 + "0" * 6 + "1" * 30)
+    start = datetime(2026, 10, 7, 8, tzinfo=UTC)
+
+    assert changes_in([record]) == [
+        (WearStatus.NOT_WORN, start + SLOT * 50, ACTIVITY),
+        (WearStatus.WORN, start + SLOT * 56, ACTIVITY),
+    ]
+
+
+def test_a_trailing_non_wear_run_under_the_threshold_is_not_a_removal_yet():
+    assert changes_in([day("2026-10-07", "1" * 50 + "00")]) == []
+
+
+def test_a_trailing_removal_contradicted_by_heart_rate_is_not_a_removal():
+    record = day("2026-10-07", "1" * 50 + "0" * 6)
+    start = datetime(2026, 10, 7, 8, tzinfo=UTC)
+
+    assert changes_in([record], [start + SLOT * 53]) == []
+
+
+def test_heart_rate_after_a_trailing_removal_is_a_put_on():
+    record = day("2026-10-07", "1" * 50 + "0" * 6)
+    start = datetime(2026, 10, 7, 8, tzinfo=UTC)
+    pulse = start + SLOT * 57
+
+    assert changes_in([record], [pulse], now=pulse) == [
+        (WearStatus.NOT_WORN, start + SLOT * 50, ACTIVITY),
+        (WearStatus.WORN, pulse, HEART_RATE),
+    ]
+
+
+def test_heart_rate_stamped_in_the_future_is_not_a_put_on():
+    record = day("2026-10-07", "1" * 50 + "0" * 6)
+
+    assert [c[0] for c in changes_in([record], [end_of(record) + timedelta(hours=2)])] == [WearStatus.NOT_WORN]
+
+
+def test_a_gap_in_the_data_between_worn_stretches_is_not_a_change():
+    days = [day("2026-10-07", "1" * 288), day("2026-10-09", "1" * 50)]
+
+    assert changes_in(days) == []

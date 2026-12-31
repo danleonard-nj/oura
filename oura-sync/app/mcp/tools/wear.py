@@ -39,7 +39,8 @@ def register(server: MCPServer, runner: ToolRunner) -> None:
         title="Oura ring wear history",
         description=(
             "When the ring was worn and when it was off, as intervals, plus worn / not-worn minute "
-            "totals and the removals and put-ons the poller detected. Built from Oura's 5-minute "
+            "totals and each removal and put-on as a transition -- `live` false when it was "
+            "already over by the time the ring synced. Built from Oura's 5-minute "
             "activity classification, with short non-wear blips (under 15 minutes by default) "
             "counted as worn. `covered_through` is where Oura's data ends -- nothing after it is "
             "known yet. "

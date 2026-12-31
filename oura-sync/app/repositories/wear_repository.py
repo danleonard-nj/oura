@@ -8,6 +8,9 @@
   evidence timestamps behind it.
 * `wear_transitions` -- each change between WORN and NOT_WORN, keyed by the
   evidence time it happened at, so re-detecting the same change is a no-op.
+  `live` is false for one reconstructed from data that synced after it was
+  over. Those to alert on carry `alert`, `alerted_at` once the alert went,
+  and `resolved_at` once a later change made the alert moot.
 """
 
 from __future__ import annotations
@@ -29,7 +32,13 @@ class WearRepository:
     # ── Activity days ─────────────────────────────────────────────────────
 
     async def save_day(
-        self, account_id: str, *, day: str, start: datetime, class_5_min: str, non_wear_seconds: int | None
+        self,
+        account_id: str,
+        *,
+        day: str,
+        start: datetime,
+        class_5_min: str,
+        non_wear_seconds: int | None,
     ) -> bool:
         """Store a day's classification unless what is stored already covers more.
 
@@ -84,6 +93,40 @@ class WearRepository:
             return False
         await self._transitions.update_one(query, {"$set": fields}, upsert=True)
         return True
+
+    async def update_transition(self, account_id: str, *, status: str, at: datetime, **fields: Any) -> None:
+        await self._transitions.update_one(
+            {"account_id": account_id, "status": status, "at": at}, {"$set": fields}
+        )
+
+    async def move_transition(self, account_id: str, *, status: str, at: datetime, to: datetime) -> None:
+        """Re-time a stored transition, keeping everything else about it."""
+        await self._transitions.update_one(
+            {"account_id": account_id, "status": status, "at": at}, {"$set": {"at": to}}
+        )
+
+    async def pending_alerts(self, account_id: str, *, since: datetime) -> list[dict[str, Any]]:
+        """Transitions marked for alerting, not yet sent or resolved, detected since `since`; oldest first."""
+        cursor = self._transitions.find(
+            {
+                "account_id": account_id,
+                "alert": True,
+                "alerted_at": None,
+                "resolved_at": None,
+                "detected_at": {"$gte": since},
+            },
+            projection={"_id": False},
+        ).sort("at", 1)
+        return [document async for document in cursor]
+
+    async def last_transition(self, account_id: str, *, through: datetime) -> dict[str, Any] | None:
+        """The newest transition at or before `through`."""
+        cursor = (
+            self._transitions.find({"account_id": account_id, "at": {"$lte": through}}, projection={"_id": False})
+            .sort("at", -1)
+            .limit(1)
+        )
+        return next(iter([document async for document in cursor]), None)
 
     async def transitions(
         self, account_id: str, *, since: datetime, until: datetime, limit: int = 1000

@@ -1,4 +1,4 @@
-"""Ring wear status, its history, and the poll and backfill triggers, behind Azure AD gateway auth."""
+"""Ring wear status, its history, and the poll, backfill and alert-test triggers, behind Azure AD gateway auth."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ from datetime import UTC, datetime
 from depi_quart import QuartInjector
 from quart import Blueprint, request
 
+from app.clients.notifications import NotificationError
 from app.models.config import GatewayAuthConfig
 from app.models.errors import OuraError
+from app.services.alert_service import AlertService
 from app.services.backfill_service import EARLIEST
 from app.services.history_service import parse_bound
 from app.services.wear_service import WearService, history_window
@@ -61,6 +63,19 @@ def create_wear_blueprint(injector: QuartInjector) -> Blueprint:
         except OuraError as exc:
             return json_error(exc.message, 400)
         return json_response(await wear.backfill(since, until))
+
+    @wear_bp.route("/internal/wear/test-alert", methods=["POST"])
+    @guard
+    @injector.inject
+    async def test_alert(alerts: AlertService):
+        """Send a test SMS through the configured provider, to check the credentials end to end."""
+        if not alerts.enabled:
+            return json_error("No notification provider is configured; set the twilio section.", 409)
+        try:
+            await alerts.send_test()
+        except NotificationError as exc:
+            return json_error(exc.message, 502)
+        return json_response({"sent": True})
 
     return wear_bp
 

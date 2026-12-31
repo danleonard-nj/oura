@@ -60,17 +60,24 @@ class WearInterval(BaseModel):
 
 
 class WearTransition(BaseModel):
-    """A live-detected change between WORN and NOT_WORN, at the evidence's time."""
+    """A change between WORN and NOT_WORN, at the evidence's time.
+
+    `live` is false when the change was reconstructed from data that synced
+    after it was already over; null on transitions recorded before the flag
+    existed. `source` is the Oura collection that showed it.
+    """
 
     status: WearStatus
     previous: WearStatus | None = None
     at: datetime
     detected_at: datetime
     confidence: Confidence
+    live: bool | None = None
+    source: str | None = None
 
 
 class WearHistory(BaseModel):
-    """Retrospective wear intervals and live transitions over a window, oldest first.
+    """Retrospective wear intervals and detected transitions over a window, oldest first.
 
     `covered_through` is the end of the newest classified 5-minute slot.
     """

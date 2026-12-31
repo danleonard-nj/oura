@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from app.utilities.caller import get_caller_address
 from app.utilities.logging import get_logger
 from app.models.audit import AuditEvent
 from app.repositories.audit_repository import AuditRepository
@@ -24,6 +25,11 @@ class AuditService:
         self._repository = repository
 
     async def record(self, event: AuditEvent) -> None:
+        caller = get_caller_address()
+        event = event.model_copy(update={
+            "remote_addr": caller.remote_addr,
+            "forwarded_for": caller.forwarded_for,
+        })
         logger.log(
             logging.WARNING if event.status in {"error", "partial"} else logging.INFO,
             f"{event.action.value} {event.status}",
@@ -31,6 +37,8 @@ class AuditService:
                 "correlation_id": event.correlation_id,
                 "action": event.action.value,
                 "account_id": event.account_id,
+                "remote_addr": event.remote_addr,
+                "forwarded_for": event.forwarded_for,
                 "tool": event.tool,
                 "resource": event.resource,
                 "date_range": _range_text(event),

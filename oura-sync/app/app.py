@@ -8,7 +8,7 @@
     /api/snapshots/<r>    stored snapshots (Azure AD gateway auth)
     /api/history/<r>      stored history of any resource (Azure AD gateway auth)
     /api/wear/*, /internal/wear/*
-                          ring wear status, history, poll and backfill (Azure AD gateway auth)
+                          ring wear status, history, poll, backfill, test alert (Azure AD gateway auth)
     /api/*                administrative status, audit, request log, webhooks
     /oauth/*              Oura authorization code flow
     /webhooks/oura        Oura webhook verification and events
@@ -68,6 +68,7 @@ from app.routes import (
 from app.utilities.logging import configure_logging, get_logger
 from app.utilities.middleware import CorrelationIdMiddleware
 from app.services.backfill_service import BackfillService
+from app.clients.notifications import NotificationProvider
 from app.services.scheduler import JobScheduler
 from app.utilities.mongo import ensure_indexes
 from app.utilities.provider import create_provider
@@ -132,6 +133,8 @@ def create_app() -> Quart:
                 "sync_interval_hours": provider.resolve(SyncConfig).interval_hours,
                 "backfill_enabled": provider.resolve(SyncConfig).backfill_enabled,
                 "wear_poll_interval_minutes": provider.resolve(WearConfig).poll_interval_minutes,
+                "wear_alerts": provider.resolve(NotificationProvider).enabled
+                and [s.value for s in provider.resolve(WearConfig).alert_on],
             },
         )
 
