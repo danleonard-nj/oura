@@ -73,7 +73,7 @@ route, with the blueprint's own bearer/OAuth auth in front of it.
 | `/oauth/authorize`, `/oauth/callback`          | Our OAuth2 flow **as a client of Oura**     | `state` nonce                              |
 | `/authorize`, `/token`, `/register`, `/revoke` | Us **as an OAuth2 server** for MCP clients  | PKCE, DCR, consent                         |
 | `/.well-known/oauth-*`                         | OAuth discovery metadata                    | none (public by design)                    |
-| `/consent`                                     | Approval screen for an MCP authorization    | `mcp.oauth.owner_password`                 |
+| `/consent`                                     | Approval screen, via `OwnerOAuthBlueprint`  | `mcp.oauth.owner_password`                 |
 | `/webhooks/oura`                               | Oura webhooks                               | Oura challenge + HMAC signature            |
 | `/api/*` (the rest)                            | Admin status, audit, request log, webhooks  | `Authorization: Bearer <mcp.api_key>`      |
 
@@ -86,18 +86,20 @@ The prefixes keep them apart; only the latter appears when
 ```
 app/
   app.py              create_app(): Quart app, blueprints, the MCP extension, startup/shutdown
-  clients/            OuraApiClient, WebhookSubscriptionClient, OuraOAuthClient
+  clients/            OuraApiClient, WebhookSubscriptionClient, OuraOAuthClient,
+                      NotificationProvider (protocol) + TwilioNotificationProvider
   services/           OuraService, TokenService, CacheService, OAuthService, AuditService,
-                      SummaryService, WebhookService, McpAuthService,
+                      SummaryService, WebhookService,
                       SnapshotService, SyncService, HistoryService, WearService,
-                      JobScheduler (APScheduler: sync, back-sync, wear poll)
+                      AlertService, JobScheduler (APScheduler: sync, back-sync, wear poll)
                       (+ wear_detection, its pure rules)
-  repositories/       Mongo/Redis persistence: tokens, audit, oauth, webhooks,
+  repositories/       Mongo/Redis persistence: tokens, audit, webhooks,
                       request log, snapshots, wear
-  routes/             Quart blueprints: health, admin, oauth, webhooks, consent, sync,
+  routes/             Quart blueprints: health, admin, oauth, webhooks, sync,
                       wear, home
   mcp/
-    app.py            MCPServer + MCPBlueprint, endpoint auth (with_oauth / with_bearer)
+    app.py            MCPServer + MCPBlueprint, endpoint auth
+    oauth.py          authorization server for MCP clients (OwnerOAuthBlueprint)
     tools/            one module per area: summary, sleep, readiness, stress, activity,
                       heart, battery, profile, query, history, wear; common.py holds
                       the audited runner
@@ -161,7 +163,7 @@ tools/call
 Oura data in `oura_records` and `resource_snapshots` with its progress in
 `sync_state` (see [Snapshot sync](#snapshot-sync)), `wear_days`,
 `wear_status` and `wear_transitions` (see [Ring wear status](#ring-wear-status)), plus
-`oauth_clients` and `oauth_refresh_tokens` when MCP OAuth is on. The database
+`mcp_oauth_clients` and `mcp_oauth_refresh_tokens` when MCP OAuth is on. The database
 is still named `oura_mcp`, so nothing had to move when the services merged.
 
 **MCP tools still read Oura live.** The synced copy exists so data Oura
@@ -278,6 +280,13 @@ set `sync.interval_hours` to 0; running both is harmless, just redundant.
 both optional; `restart` forgets saved progress so the walk starts again from
 today. It answers 409 if this replica is already walking.
 
+Before the client compensated for `daily_activity`'s exclusive `end_date`,
+every back-sync window lost its end day -- one day in each `sync.chunk_days`
+(90) -- and the regular sync only picked up today's record on the next run.
+A walk made before that fix leaves those gaps in `oura_records`; re-walk it
+once with `{"resources": ["daily_activity"], "restart": true}`. Records
+already archived are upserted, not duplicated.
+
 `GET /api/history/<resource>` takes `since`/`until` (ISO-8601 dates or
 datetimes, inclusive; a bare `until` date covers the whole day) and `limit`
 (default 1000, max 5000; the most recent records win when the window holds
@@ -326,7 +335,9 @@ again on every read, so an outage cannot leave a stale `WORN` on display.
   but the ring does not sample continuously while worn either (hour-long
   daytime gaps are normal), so a missing sample never means it is off.
 - **`daily_activity` treats `end_date` as exclusive** (unlike `daily_sleep`):
-  `start_date=end_date=D` returns nothing. The poller asks for today + 2.
+  `start_date=end_date=D` returns nothing. `OuraApiClient.fetch_range` sends
+  `end_date + 1` for it, so callers stay inclusive; the poller asks for
+  today + 1 to cover timezones already on tomorrow.
 
 ### Rules
 
@@ -353,8 +364,28 @@ shorter than the threshold between worn stretches do not reset it.
   source, `since`, `last_worn_at`, `latest_evidence_at`,
   `activity_through`, `heart_rate_through`, `checked_at`, `last_error`.
 - `wear_transitions` -- each change between `WORN` and `NOT_WORN`, at the
-  evidence time it happened, unique per (status, time). Flickers through
-  `UNKNOWN` are not transitions, and re-polling the same evidence adds none.
+  evidence time it happened, unique per (status, time), with `previous`,
+  `previous_at`, `detected_at`, `confidence`, `source` and `live`. Flickers
+  through `UNKNOWN` are not transitions, and re-polling the same evidence
+  adds none.
+
+Transitions come from the whole stored timeline, not just its newest edge
+(`wear_detection.changes`). Syncs arrive a few times a day, so a ring taken
+off and put back on between two of them is worn at both polls: judging only
+the newest evidence, the poller used to see "still worn" and record
+nothing, while the intervals -- built from the whole timeline -- showed the
+removal. Now every poll reads every removal and put-on in the lookback
+window with the same rules (blips under `min_non_wear_minutes` absorbed, a
+trailing removal with heart rate inside it a conflict), and stores the ones
+not stored yet. Stored transitions alternate, which is how a known change
+is told from a new one, and how a put-on first seen in heart rate is moved
+back to the slot activity data later shows it began.
+
+`live` says whether a change was still the current state when its data
+arrived. The removal in the example above is `live: false` --
+reconstructed, history only. The first poll after deploy records what its
+lookback shows but alerts nothing; transitions stored before `live` existed
+read `null`.
 
 Judgement always runs over the *stored* days plus the last heart-rate time
 already known, so a failed or partial poll can add evidence but never take
@@ -363,6 +394,76 @@ it away. Each source is fetched on its own: a failing one is recorded in
 (activity). A failure is logged once when it starts and once when it
 recovers, not every poll. Each 15-minute interval is claimed in Redis, so
 replicas never poll twice.
+
+### Alerts
+
+A new removal texts you, through whichever `NotificationProvider`
+DI supplies -- Twilio SMS, via Twilio's own SDK (not the old Twilio gateway
+service):
+
+```python
+services.add_singleton(NotificationProvider, TwilioNotificationProvider)
+```
+
+```
+Did You Forget Your Ring?
+
+Oura last saw your ring at 12:20 PM EDT.
+```
+
+- `wear.alert_on` picks the transitions that text: `["NOT_WORN"]` by
+  default; add `"WORN"` for a "back on" text too, or `[]` for none.
+- Only live transitions text. A removal that was over before it synced
+  never does, and a "back on" goes only after a removal text did.
+- Once per transition: `alerted_at` is set when the send succeeds. A failed
+  send is retried on the next polls for an hour, then dropped as stale; its
+  `alert_error` stays on the transition. If the ring goes back on first, the
+  removal gets `resolved_at` and its text is never sent.
+- "Sent" means Twilio accepted it, not that it reached the phone; with
+  several recipients, a retry after one fails re-texts the others. Both are
+  noted in `clients/notifications.py` for later.
+- Times are Eastern -- `wear.alert_timezone`, `America/New_York`, so EST in
+  winter and EDT in summer -- with the weekday when it was not today. "Last
+  saw" is the start of the non-wear run: the last moment the ring was on.
+- **It is only as quick as the ring's sync.** A removal is confirmed after
+  `min_non_wear_minutes` of non-wear has reached Oura's cloud *and* the next
+  poll runs -- and nothing reaches the cloud until the phone syncs the ring.
+  Background sync is unreliable, so the phone opens the Oura app on a
+  schedule instead (see below), and the poll after it decides.
+- **A late sync still counts.** What the ring is doing *now* goes `UNKNOWN`
+  once the evidence is `max_evidence_age_minutes` (60) old, but a removal
+  the evidence shows is still recorded and alerted from evidence up to
+  `transition_max_age_minutes` (180) old -- a batch that took a while to
+  reach Oura's API still says when the ring came off.
+- Every recipient in `twilio.to_numbers` gets each alert. Logs show only
+  the last four digits of a number; Twilio's own request logging is muted
+  because it carries recipients and bodies.
+- With no `twilio` section, alerts are simply off. Half a section fails at
+  startup, naming the missing keys.
+
+#### Making sure a sync happens
+
+Nothing here can make the ring sync: its data reaches Oura only through the
+phone app, and the ring cannot be reached over Bluetooth while the phone
+holds its connection. So the phone opens the Oura app on a schedule -- on
+Samsung, a Modes & Routines routine at 9:30 PM (add more times for daytime
+coverage). Opening the app syncs the ring; the next poll (at :45) sees the
+data, and if the ring has been off at least `min_non_wear_minutes`, the
+alert goes out. A ring taken off *after* the last scheduled sync is not
+seen until the next one.
+
+Check the credentials before relying on it:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $GATEWAY_TOKEN" https://oura.example.com/internal/wear/test-alert | jq
+```
+
+`{"sent": true}`, a `409` if Twilio is not configured, or a `502` naming
+which recipients failed and Twilio's error code.
+
+To swap the channel, implement `NotificationProvider` -- an `enabled`
+property and `async send(message)` raising `NotificationError` -- and change
+that one registration.
 
 ### Delayed sync and backfill
 
@@ -378,6 +479,7 @@ safe to repeat.
 | `/api/wear/history`       | GET    | Azure AD bearer token | Intervals, totals and transitions; `since`/`until` (default: last 7 days) |
 | `/internal/wear/poll`     | POST   | Azure AD bearer token | Poll now                                                                  |
 | `/internal/wear/backfill` | POST   | Azure AD bearer token | Optional `{"since", "until"}`; derive history from the archive            |
+| `/internal/wear/test-alert` | POST | Azure AD bearer token | Send a test SMS through the configured provider                          |
 
 MCP: `oura_wear_status` and `oura_wear_intervals`.
 
@@ -621,7 +723,8 @@ value).
 | `webhooks` | —                                 | `verification_token` (required to accept webhook subscriptions)                                        |
 | `cache`    | —                                 | `enabled`, TTLs                                                                                        |
 | `sync`     | —                                 | `resources` (default: all), `interval_hours`, `lookback_days`, `chunk_days`, `backfill_enabled`, `backfill_start`, `backfill_empty_chunks` -- see [Back-sync](#back-sync) |
-| `wear`     | —                                 | `poll_interval_minutes` (0 turns it off), `lookback_days`, `heart_rate_lookback_hours`, `max_evidence_age_minutes`, `min_non_wear_minutes` -- see [Ring wear status](#ring-wear-status) |
+| `wear`     | —                                 | `poll_interval_minutes` (0 turns it off), `lookback_days`, `heart_rate_lookback_hours`, `max_evidence_age_minutes`, `transition_max_age_minutes`, `min_non_wear_minutes`, `alert_on`, `alert_timezone` -- see [Ring wear status](#ring-wear-status) |
+| `twilio`   | —                                 | `account_sid`, `auth_token`, `from_number`, `to_numbers` (all or none; none turns [alerts](#alerts) off), `request_timeout_seconds` |
 | `auth`     | —                                 | `tenant_id`, `audiences`, `required_role` -- gateway auth on the sync routes; unset, they always refuse |
 
 `auth` has the same shape as framework's own `auth` section, so the file reads
@@ -643,7 +746,8 @@ The rest come from elsewhere: `oura.client_id`/`client_secret` from
 <https://cloud.ouraring.com/oauth/applications> (see
 [Registering an Oura OAuth application](#registering-an-oura-oauth-application)),
 `auth.tenant_id`/`audiences` from this service's Azure AD app registration,
-and the Mongo/Redis connection strings from the cluster.
+`twilio.account_sid`/`auth_token` and `from_number` from the Twilio
+console, and the Mongo/Redis connection strings from the cluster.
 
 What rotating each one costs -- worth knowing before you regenerate any of
 them:
@@ -1176,7 +1280,9 @@ hit/miss/bypass/invalidation; MCP bearer auth; the full MCP OAuth flow
 guarantee; DNS-rebinding rejection; a sync run storing a snapshot that
 `oura_resource_history` then returns; ring removal and replacement,
 heart-rate gaps, stale and late-syncing data, the 04:00 activity-day
-boundary, repeated polls, backfill and conflicting evidence; Azure AD token
+boundary, repeated polls, backfill and conflicting evidence; alerts sent
+once per transition, retried, and rendered in the ring's local time; Twilio
+recipients masked in errors; Azure AD token
 validation; and health and readiness behaviour.
 
 ---
@@ -1206,6 +1312,8 @@ validation; and health and readiness behaviour.
   capabilities dropped, and no privilege escalation.
 - **Correlation ids** flow from the inbound request through tool execution,
   Oura calls and Mongo audit rows, and come back in `x-correlation-id`.
+- **Audit rows carry the actual caller address**: `remote_addr` (the connecting
+  peer) and `forwarded_for` (`X-Forwarded-For` as received).
 
 ---
 
@@ -1223,7 +1331,8 @@ to a store lookup. Adding OAuth did not change the header path.
 
 ### Enabling it
 
-Set one secret:
+The authorization server is framework's `OwnerOAuthBlueprint`, wired in
+`app/mcp/oauth.py`. Set one secret, at least 32 characters:
 
 ```bash
 python -c "import secrets; print(secrets.token_urlsafe(48))"   # -> mcp.oauth.owner_password
@@ -1273,8 +1382,9 @@ still has to be approved on the consent screen.
 - Access tokens: opaque random values, 1 hour, in Redis, stored **hashed** —
   a database dump is not a set of working tokens.
 - Refresh tokens: 30 days, in Mongo so they survive a Redis flush, **rotated
-  on every use** and the old one deleted, the same single-use discipline Oura
-  applies to its own.
+  on every use**. Presenting one that was already rotated revokes every token
+  from that authorization, since either the client or a thief holds a copy.
+- Every token is bound to the `/mcp` URL, and `/mcp` refuses any that is not.
 - Authorization codes: 60 seconds, single-use via an atomic `GETDEL`, so a
   replay finds nothing on any replica.
 - Registered clients: Mongo, so a connector never has to re-register.
@@ -1286,7 +1396,9 @@ claims.
 Failed consent attempts are counted per authorization request and lock out
 after `mcp.oauth.consent_max_attempts`. The counter is keyed on the transaction,
 not the source IP — behind an ingress every request shares one address, so
-per-IP counting would lock out everyone at once or nobody.
+per-IP counting would lock out everyone at once or nobody. Because anyone can
+start new requests, 20 failures across all of them within the lockout window
+lock consent for everyone, for longer each time.
 
 ### Revoking access
 
@@ -1294,8 +1406,8 @@ per-IP counting would lock out everyone at once or nobody.
 curl -sX POST https://oura.dan-leonard.com/revoke -d "token=<access-or-refresh-token>"
 ```
 
-Or drop the client's record from `oauth_clients` and delete its refresh tokens
-from `oauth_refresh_tokens`. Rotating `mcp.oauth.owner_password` prevents new
+Or drop the client's record from `mcp_oauth_clients` and delete its refresh
+tokens from `mcp_oauth_refresh_tokens`. Rotating `mcp.oauth.owner_password` prevents new
 authorizations but does not revoke existing tokens.
 
 ## Migrating from oura-mcp + oura-sync
@@ -1377,6 +1489,8 @@ tokens (stored in Mongo and Redis, not in the pod) all carry over.
   live.
 - **Ring wear status lags the ring.** It is only as fresh as the ring's last
   sync through the phone; with the phone away it reads `UNKNOWN`, by design.
+  In particular, a ring left at home while the phone leaves with you never
+  syncs its non-wear, so no removal alert can fire for it.
   A `daily_activity` webhook could trigger a poll sooner; nothing wires that
   up yet. Charging is non-wear, as Oura classifies it.
 - **Webhook events are not proactively fetched.** A notification invalidates

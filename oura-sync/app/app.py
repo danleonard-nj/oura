@@ -8,7 +8,7 @@
     /api/snapshots/<r>    stored snapshots (Azure AD gateway auth)
     /api/history/<r>      stored history of any resource (Azure AD gateway auth)
     /api/wear/*, /internal/wear/*
-                          ring wear status, history, poll and backfill (Azure AD gateway auth)
+                          ring wear status, history, poll, backfill, test alert (Azure AD gateway auth)
     /api/*                administrative status, audit, request log, webhooks
     /oauth/*              Oura authorization code flow
     /webhooks/oura        Oura webhook verification and events
@@ -46,6 +46,7 @@ from quart import Quart
 from redis.asyncio import Redis
 
 from app.mcp.app import create_mcp_blueprint
+from app.mcp.oauth import create_mcp_oauth_blueprint
 from app.models.config import (
     CacheConfig,
     GatewayAuthConfig,
@@ -57,7 +58,6 @@ from app.models.config import (
 )
 from app.routes import (
     create_admin_blueprint,
-    create_consent_blueprint,
     create_health_blueprint,
     create_oauth_blueprint,
     create_sync_blueprint,
@@ -68,6 +68,7 @@ from app.routes import (
 from app.utilities.logging import configure_logging, get_logger
 from app.utilities.middleware import CorrelationIdMiddleware
 from app.services.backfill_service import BackfillService
+from app.clients.notifications import NotificationProvider
 from app.services.scheduler import JobScheduler
 from app.utilities.mongo import ensure_indexes
 from app.utilities.provider import create_provider
@@ -99,10 +100,14 @@ def create_app() -> Quart:
         create_webhooks_blueprint(injector),
         create_sync_blueprint(injector),
         create_wear_blueprint(injector),
-        create_consent_blueprint(injector),
     ):
         app.register_blueprint(blueprint)
-    app.register_blueprint(create_mcp_blueprint(mcp, service, provider))
+
+    mcp_oauth = None
+    if mcp.oauth.enabled:
+        mcp_oauth = create_mcp_oauth_blueprint(mcp, service, provider)
+        app.register_blueprint(mcp_oauth)
+    app.register_blueprint(create_mcp_blueprint(mcp, service, provider, mcp_oauth))
 
     @app.before_serving
     async def startup() -> None:
@@ -132,6 +137,8 @@ def create_app() -> Quart:
                 "sync_interval_hours": provider.resolve(SyncConfig).interval_hours,
                 "backfill_enabled": provider.resolve(SyncConfig).backfill_enabled,
                 "wear_poll_interval_minutes": provider.resolve(WearConfig).poll_interval_minutes,
+                "wear_alerts": provider.resolve(NotificationProvider).enabled
+                and [s.value for s in provider.resolve(WearConfig).alert_on],
             },
         )
 

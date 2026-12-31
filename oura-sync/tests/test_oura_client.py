@@ -86,6 +86,27 @@ async def test_daily_collections_send_date_bounds(config):
     assert query["end_date"] == ["2026-09-03"]
 
 
+async def test_daily_activity_asks_for_the_day_after_because_oura_excludes_end_date(config):
+    """`daily_activity` treats `end_date` as exclusive (verified live 2026-10-09);
+    callers ask inclusively, so the client sends one day more."""
+    client, sent = build(lambda r, n: httpx2.Response(200, json={"data": []}), config)
+
+    await client.fetch_range("tok", Resource.DAILY_ACTIVITY, "2026-10-07", "2026-10-07")
+
+    query = parse_qs(urlsplit(str(sent[0].url)).query)
+    assert query["start_date"] == ["2026-10-07"]
+    assert query["end_date"] == ["2026-10-08"]
+
+
+async def test_daily_activity_drops_the_extra_day_if_oura_returns_it(config):
+    days = [{"day": "2026-10-06"}, {"day": "2026-10-07"}, {"day": "2026-10-08"}]
+    client, _ = build(lambda r, n: httpx2.Response(200, json={"data": days}), config)
+
+    records = await client.fetch_range("tok", Resource.DAILY_ACTIVITY, "2026-10-06", "2026-10-07")
+
+    assert [r["day"] for r in records] == ["2026-10-06", "2026-10-07"]
+
+
 async def test_heart_rate_sends_datetime_bounds_covering_whole_days(config):
     """Oura treats heart-rate bounds as instants, so they must span the day."""
     client, sent = build(lambda r, n: httpx2.Response(200, json={"data": []}), config)

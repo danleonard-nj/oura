@@ -21,9 +21,12 @@ from datetime import UTC, datetime
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from framework.mcp.oauth import InMemoryOAuthStore, OAuthStore
 from starlette.testclient import TestClient
 
+from app.clients.notifications import NotificationProvider, TwilioNotificationProvider
 from app.clients.oura_client import OuraApiClient, WebhookSubscriptionClient
+from app.models.audit import AuditAction
 from app.models.resources import Resource
 from app.repositories.audit_repository import AuditRepository
 from app.repositories.request_log_repository import RequestLogRepository
@@ -32,6 +35,7 @@ from app.repositories.webhook_repository import WebhookRepository
 from tests.conftest import (
     FakeAuditRepository,
     FakeDatabase,
+    FakeNotifier,
     FakeRedis,
     FakeRequestLogRepository,
     FakeTokenRepository,
@@ -133,6 +137,7 @@ def fakes(stub_client):
         "oura": stub_client,
         "subscriptions": StubSubscriptions(),
         "database": FakeDatabase(),
+        "oauth": InMemoryOAuthStore(),
     }
 
 
@@ -156,6 +161,7 @@ def running_app(config, fakes, monkeypatch, tmp_path):
         services.add_singleton(AsyncMongoClient, factory=lambda _: fakes["mongo"])
         services.add_singleton(AsyncDatabase, factory=lambda _: fakes["database"])
         services.add_singleton(Redis, factory=lambda _: fakes["redis"])
+        services.add_singleton(OAuthStore, factory=lambda _: fakes["oauth"])
         services.add_singleton(TokenRepository, factory=lambda _: fakes["tokens"])
         services.add_singleton(AuditRepository, factory=lambda _: fakes["audit"])
         services.add_singleton(RequestLogRepository, factory=lambda _: fakes["requests"])
@@ -164,6 +170,8 @@ def running_app(config, fakes, monkeypatch, tmp_path):
         services.add_singleton(
             WebhookSubscriptionClient, factory=lambda _: fakes["subscriptions"]
         )
+        if "notifier" in fakes:
+            services.add_singleton(NotificationProvider, factory=lambda _: fakes["notifier"])
         return create_provider(services)
 
     monkeypatch.setattr(app_module, "create_provider", create_provider_with_fakes)
@@ -611,6 +619,20 @@ def test_clear_cache_reports_failures_when_redis_is_down(client, fakes):
     assert cleared["result"]["structuredContent"] == {"cleared": [], "failed": ["daily_sleep"]}
 
 
+def test_audited_tool_calls_record_the_actual_ip(client, fakes):
+    initialize(client)
+    for address in ("203.0.113.7", "203.0.113.8"):
+        client.headers["x-forwarded-for"] = address
+        rpc(client, "tools/call", {
+            "name": "oura_sleep",
+            "arguments": {"start_date": "2026-09-01", "end_date": "2026-09-02"},
+        }, request_id=2)
+
+    invocations = [e for e in fakes["audit"].events if e.action.value == "tool_invoked"]
+    assert [e.forwarded_for for e in invocations] == ["203.0.113.7", "203.0.113.8"]
+    assert {e.remote_addr for e in invocations} == {"testclient"}
+
+
 def test_a_tool_call_is_audited(client, fakes):
     call_tool(client, "oura_sleep", {"start_date": "2026-09-01", "end_date": "2026-09-02"})
 
@@ -1035,7 +1057,7 @@ def test_resource_history_reports_a_bad_date_as_a_tool_error(client):
 
 # ── MCP OAuth over HTTP ───────────────────────────────────────────────────
 
-OWNER_PASSWORD = "owner-secret-for-tests"
+OWNER_PASSWORD = "owner-secret-for-tests-at-least-32-chars"
 CLIENT_REDIRECT = "https://client.example/callback"
 
 
@@ -1072,7 +1094,8 @@ def test_the_api_key_still_works_with_oauth_enabled(oauth_client):
     initialize(oauth_client)
 
 
-def test_an_oauth_client_can_authorize_and_call_mcp(oauth_client):
+def authorize_client(oauth_client) -> tuple[str, dict]:
+    """Register, approve and exchange; returns the client id and its tokens."""
     registration = oauth_client.post(
         "/register",
         json={
@@ -1132,9 +1155,11 @@ def test_an_oauth_client_can_authorize_and_call_mcp(oauth_client):
         },
     )
     assert token.status_code == 200, token.text
-    access_token = token.json()["access_token"]
+    return client_id, token.json()
 
-    response = oauth_client.post(
+
+def ping_mcp(oauth_client, access_token: str):
+    return oauth_client.post(
         "/mcp",
         json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
         headers={
@@ -1143,10 +1168,74 @@ def test_an_oauth_client_can_authorize_and_call_mcp(oauth_client):
             "Host": HOST,
         },
     )
+
+
+def refresh_tokens(oauth_client, client_id: str, refresh_token: str):
+    return oauth_client.post(
+        "/token",
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+        },
+    )
+
+
+def test_an_oauth_client_can_authorize_and_call_mcp(oauth_client):
+    _, tokens = authorize_client(oauth_client)
+
+    response = ping_mcp(oauth_client, tokens["access_token"])
+
     assert response.status_code == 200, response.text
 
 
-def test_a_wrong_owner_password_does_not_issue_a_code(oauth_client):
+def test_refreshed_tokens_are_accepted_by_mcp(oauth_client):
+    """Refreshed tokens once lost their resource, so every refresh logged the client out."""
+    client_id, tokens = authorize_client(oauth_client)
+
+    for _ in range(2):
+        refreshed = refresh_tokens(oauth_client, client_id, tokens["refresh_token"])
+        assert refreshed.status_code == 200, refreshed.text
+        tokens = refreshed.json()
+
+        response = ping_mcp(oauth_client, tokens["access_token"])
+        assert response.status_code == 200, response.text
+
+
+def test_reusing_a_rotated_refresh_token_revokes_the_connection(oauth_client, fakes):
+    client_id, tokens = authorize_client(oauth_client)
+    current = refresh_tokens(oauth_client, client_id, tokens["refresh_token"]).json()
+
+    reused = refresh_tokens(oauth_client, client_id, tokens["refresh_token"])
+
+    assert reused.status_code == 400
+    assert ping_mcp(oauth_client, current["access_token"]).status_code == 401
+    event = mcp_oauth_events(fakes)[-1]
+    assert (event.status, event.detail["event"]) == ("rejected", "refresh_token_reused")
+
+
+def mcp_oauth_events(fakes) -> list:
+    return [e for e in fakes["audit"].events if e.action is AuditAction.MCP_OAUTH]
+
+
+def test_consent_is_audited_without_secrets(oauth_client, fakes):
+    _, tokens = authorize_client(oauth_client)
+
+    [event] = mcp_oauth_events(fakes)
+
+    assert (event.status, event.detail["event"]) == ("ok", "consent_granted")
+    dumped = event.model_dump_json()
+    assert OWNER_PASSWORD not in dumped
+    assert tokens["access_token"] not in dumped
+    assert tokens["refresh_token"] not in dumped
+
+
+def test_oauth_routes_are_absent_without_an_owner_password(client):
+    assert client.get("/consent").status_code == 404
+    assert client.get("/.well-known/oauth-authorization-server").status_code == 404
+
+
+def test_a_wrong_owner_password_does_not_issue_a_code(oauth_client, fakes):
     registration = oauth_client.post(
         "/register",
         json={
@@ -1177,6 +1266,8 @@ def test_a_wrong_owner_password_does_not_issue_a_code(oauth_client):
 
     assert response.status_code == 401
     assert "location" not in response.headers
+    [event] = mcp_oauth_events(fakes)
+    assert (event.status, event.detail["event"]) == ("rejected", "consent_rejected")
 
 
 def test_the_scheduler_runs_a_sync_when_the_app_starts(config, fakes, monkeypatch, tmp_path):
@@ -1240,7 +1331,8 @@ def test_a_wear_poll_is_reported_by_the_route_and_the_tool(gateway_client, fakes
 
     intervals = call_tool(gateway_client, "oura_wear_intervals")["result"]["structuredContent"]
     assert [i["status"] for i in intervals["intervals"]] == ["WORN"]
-    assert [t["status"] for t in intervals["transitions"]] == ["WORN"]
+    # Worn throughout: where the data begins is not a change.
+    assert intervals["transitions"] == []
 
 
 def test_wear_history_reports_a_bad_bound(gateway_client):
@@ -1275,3 +1367,33 @@ def test_the_wear_poller_runs_when_the_app_starts(config, fakes, monkeypatch, tm
     (status,) = fakes["database"]["wear_status"].documents
     assert status["status"] == "WORN"
     assert any(k.startswith("oura:wear:schedule:default:") for k in fakes["redis"].store)
+
+
+def test_a_test_alert_is_refused_while_twilio_is_unconfigured(gateway_client):
+    response = gateway_client.post("/internal/wear/test-alert", headers=GATEWAY_AUTH)
+
+    assert response.status_code == 409
+    assert "twilio" in response.json()["detail"]
+
+
+def test_a_test_alert_goes_through_the_provider_di_supplies(config, fakes, monkeypatch, tmp_path):
+    import app.utilities.auth as auth_module
+
+    monkeypatch.setattr(auth_module, "verify_bearer_token", lambda *_args, **_kwargs: {})
+    fakes["notifier"] = FakeNotifier()
+    gateway_config = config.replace("auth", tenant_id="tenant", audiences=["api://oura-sync"])
+    with running_app(gateway_config, fakes, monkeypatch, tmp_path) as test_client:
+        response = test_client.post("/internal/wear/test-alert", headers=GATEWAY_AUTH)
+
+    assert response.status_code == 200
+    assert fakes["notifier"].sent == ["Oura: test alert from oura-sync. Ring alerts will arrive like this."]
+
+
+def test_the_notification_provider_is_twilio():
+    from app.models.config import TwilioConfig
+    from app.utilities.provider import build_services, create_provider
+
+    services = build_services()
+    services.add_singleton(TwilioConfig, factory=lambda _: TwilioConfig())
+
+    assert isinstance(create_provider(services).resolve(NotificationProvider), TwilioNotificationProvider)

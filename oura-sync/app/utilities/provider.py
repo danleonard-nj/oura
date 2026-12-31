@@ -22,11 +22,13 @@ from __future__ import annotations
 
 from depi import ServiceCollection, ServiceProvider
 from framework.configuration.configuration import Configuration
+from framework.mcp.oauth import MongoRedisOAuthStore, OAuthStore
 from httpx2 import AsyncClient, Limits, Timeout
 from pymongo import AsyncMongoClient
 from pymongo.asynchronous.database import AsyncDatabase
 from redis.asyncio import Redis
 
+from app.clients.notifications import NotificationProvider, TwilioNotificationProvider
 from app.clients.oauth_client import OuraOAuthClient
 from app.clients.oura_client import OuraApiClient, WebhookSubscriptionClient
 from app.models.config import (
@@ -38,7 +40,6 @@ from app.models.config import (
     bind_section,
 )
 from app.repositories.audit_repository import AuditRepository
-from app.repositories.oauth_repository import OAuthRepository
 from app.repositories.record_repository import RecordRepository
 from app.repositories.request_log_repository import RequestLogRepository
 from app.repositories.snapshot_repository import SnapshotRepository
@@ -46,11 +47,11 @@ from app.repositories.sync_state_repository import SyncStateRepository
 from app.repositories.token_repository import TokenRepository
 from app.repositories.wear_repository import WearRepository
 from app.repositories.webhook_repository import WebhookRepository
+from app.services.alert_service import AlertService
 from app.services.audit_service import AuditService
 from app.services.backfill_service import BackfillService
 from app.services.cache_service import CacheService
 from app.services.history_service import HistoryService
-from app.services.mcp_auth_service import McpAuthService
 from app.services.oauth_service import OAuthService
 from app.services.oura_service import OuraService
 from app.services.record_service import RecordService
@@ -64,6 +65,10 @@ from app.services.webhook_service import WebhookService
 from app.utilities.crypto import TokenCipher
 from app.utilities.mongo import create_database, create_mongo_client
 from app.utilities.redis import create_redis_client
+
+#: Redis is shared with other services that host the same authorization server.
+#: A shared prefix would have each accept the other's access tokens.
+MCP_OAUTH_KEY_PREFIX = "oura:mcp:oauth"
 
 
 def build_services() -> ServiceCollection:
@@ -121,12 +126,21 @@ def _register_clients(services: ServiceCollection) -> None:
     services.add_singleton(OuraApiClient)
     services.add_singleton(OuraOAuthClient)
     services.add_singleton(WebhookSubscriptionClient)
+    services.add_singleton(NotificationProvider, TwilioNotificationProvider)
 
 
 def _register_repositories(services: ServiceCollection) -> None:
     services.add_singleton(TokenRepository)
     services.add_singleton(AuditRepository)
-    services.add_singleton(OAuthRepository)
+    services.add_singleton(
+        OAuthStore,
+        factory=lambda provider: MongoRedisOAuthStore(
+            mongo_client=provider.resolve(AsyncMongoClient),
+            redis=provider.resolve(Redis),
+            database=provider.resolve(MongoConfig).database,
+            key_prefix=MCP_OAUTH_KEY_PREFIX,
+        ),
+    )
     services.add_singleton(WebhookRepository)
     services.add_singleton(RequestLogRepository)
     services.add_singleton(SnapshotRepository)
@@ -143,12 +157,12 @@ def _register_services(services: ServiceCollection) -> None:
     services.add_singleton(OAuthService)
     services.add_singleton(SummaryService)
     services.add_singleton(WebhookService)
-    services.add_singleton(McpAuthService)
     services.add_singleton(SnapshotService)
     services.add_singleton(RecordService)
     services.add_singleton(SyncService)
     services.add_singleton(BackfillService)
     services.add_singleton(HistoryService)
+    services.add_singleton(AlertService)
     services.add_singleton(WearService)
     services.add_singleton(JobScheduler)
 
