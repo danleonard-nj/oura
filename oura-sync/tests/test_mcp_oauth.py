@@ -316,6 +316,32 @@ async def test_refresh_rotates_both_tokens(service, store):
     assert rotated.refresh_token != token.refresh_token
 
 
+async def test_refreshed_tokens_keep_the_resource_they_were_issued_for(service, store):
+    client, _, token = await issue_tokens(service, store)
+    issued = 'https://issued.example/mcp'
+    store.refresh[token.refresh_token]['resource'] = issued
+
+    for _ in range(2):
+        refresh = await service.load_refresh_token(client, token.refresh_token)
+        token = await service.exchange_refresh_token(client, refresh, [MCP_SCOPE])
+        loaded = await service.load_access_token(token.access_token)
+        assert loaded.resource == issued
+
+
+async def test_a_refresh_token_stored_without_a_resource_gets_this_endpoint(
+    service, store, oauth_config
+):
+    """Refresh tokens issued before the resource was stored must keep working."""
+    client, _, token = await issue_tokens(service, store)
+    del store.refresh[token.refresh_token]['resource']
+
+    refresh = await service.load_refresh_token(client, token.refresh_token)
+    rotated = await service.exchange_refresh_token(client, refresh, [MCP_SCOPE])
+
+    loaded = await service.load_access_token(rotated.access_token)
+    assert loaded.resource == f'{oauth_config.service.public_base_url}{oauth_config.mcp.path}'
+
+
 async def test_a_used_refresh_token_is_dead(service, store):
     client, _, token = await issue_tokens(service, store)
     old_refresh = await service.load_refresh_token(client, token.refresh_token)
