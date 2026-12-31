@@ -14,6 +14,7 @@ per worker thread.
 
 from __future__ import annotations
 
+from datetime import date, timedelta
 from typing import Any
 
 from httpx2 import AsyncClient
@@ -49,6 +50,12 @@ RESOURCE_PATHS: dict[Resource, str] = {
     Resource.PERSONAL_INFO: "personal_info",
 }
 
+#: Collections whose `end_date` Oura treats as EXCLUSIVE, unlike the rest
+#: (`daily_sleep` and friends include it). Verified live on 2026-10-09:
+#: `daily_activity` with start_date=end_date=D returns nothing. `fetch_range`
+#: asks these for one extra day so every caller keeps inclusive semantics.
+EXCLUSIVE_END: frozenset[Resource] = frozenset({Resource.DAILY_ACTIVITY})
+
 #: Guard against a malformed `next_token` loop. Oura pages in hundreds; a range
 #: needing more than this raises `OuraTruncatedError` rather than returning
 #: part of the data as though it were all of it.
@@ -82,10 +89,18 @@ class OuraApiClient:
                 "start_datetime": f"{start_date}T00:00:00+00:00",
                 "end_datetime": f"{end_date}T23:59:59+00:00",
             }
+        elif resource in EXCLUSIVE_END:
+            day_after = date.fromisoformat(end_date) + timedelta(days=1)
+            params = {"start_date": start_date, "end_date": day_after.isoformat()}
         else:
             params = {"start_date": start_date, "end_date": end_date}
 
-        return await self._paginate(access_token, RESOURCE_PATHS[resource], params)
+        records = await self._paginate(access_token, RESOURCE_PATHS[resource], params)
+        if resource in EXCLUSIVE_END:
+            # Should Oura ever start including `end_date`, the extra day would
+            # leak through; keep the range exactly what was asked for.
+            records = [r for r in records if str(r.get("day", "")) <= end_date]
+        return records
 
     async def fetch_personal_info(self, access_token: str) -> dict[str, Any]:
         """The profile singleton, which takes no range and does not paginate."""

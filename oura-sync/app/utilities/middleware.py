@@ -15,6 +15,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.models.request_log import RequestLogEntry
 from app.repositories.request_log_repository import RequestLogRepository
+from app.utilities.caller import CallerAddress, set_caller_address
 from app.utilities.logging import get_logger, new_correlation_id, set_correlation_id
 
 CORRELATION_HEADER = "x-correlation-id"
@@ -58,6 +59,11 @@ class CorrelationIdMiddleware:
         inbound = _header(scope, CORRELATION_HEADER)
         correlation_id = inbound or new_correlation_id()
         set_correlation_id(correlation_id)
+        peer = scope.get("client") or (None, None)
+        set_caller_address(CallerAddress(
+            remote_addr=peer[0],
+            forwarded_for=_header(scope, "x-forwarded-for"),
+        ))
 
         started = time.perf_counter()
         response = {"status": None, "bytes": 0}

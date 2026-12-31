@@ -24,6 +24,9 @@ Rules, applied to the newest evidence:
 * Trailing non-wear run of at least `min_slots` -> NOT_WORN, unless heart
   rate was recorded inside it, which is a conflict -> UNKNOWN.
 * A shorter trailing non-wear run -> UNKNOWN until it grows or ends.
+
+`changes` applies the same rules to the whole timeline, for every removal
+and put-on in it -- including the ones over before the newest evidence.
 """
 
 from __future__ import annotations
@@ -254,6 +257,77 @@ def assess(
         sources,
         tail.start,
     )
+
+
+# ── Every change the evidence shows ───────────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class Change:
+    """A change between WORN and NOT_WORN, at the evidence's time.
+
+    `previous_at` is when the period it ends began (as far back as the
+    timeline reaches).
+    """
+
+    status: WearStatus
+    at: datetime
+    previous: WearStatus
+    previous_at: datetime
+    confidence: Confidence
+    source: str
+
+
+def changes(runs: list[Run], heart_rate: list[datetime], now: datetime, *, min_slots: int) -> list[Change]:
+    """Every removal and put-on in a merged timeline, oldest first.
+
+    `assess` only judges the newest evidence, so a ring taken off and put
+    back on between two syncs never shows there -- by the time anyone looks,
+    it is worn again. This reads the whole timeline instead, with the same
+    rules as `smooth` and `assess`:
+
+    * A non-wear run shorter than `min_slots` is never a removal: between
+      worn runs it is a blip, at the end it may still be growing.
+    * A trailing removal with heart rate inside it is a conflict, not a
+      removal.
+    * Heart rate after a trailing removal is the ring going back on, before
+      the activity data shows it.
+
+    The timeline's first period has nothing before it to change from, so it
+    is not a change.
+    """
+    samples = sorted(t for t in heart_rate if t <= now + CLOCK_SKEW)
+    kept = [r for r in smooth(runs, min_slots) if r.worn or r.slots >= min_slots]
+    if kept and not kept[-1].worn:
+        tail = kept[-1]
+        if any(tail.start + EDGE_TOLERANCE < t <= tail.end for t in samples):
+            kept.pop()
+
+    found: list[Change] = []
+    period: Run | None = None
+    for run in kept:
+        if period is not None and period.worn != run.worn:
+            off = period if run.worn else run
+            found.append(
+                Change(
+                    status=WearStatus.WORN if run.worn else WearStatus.NOT_WORN,
+                    at=run.start,
+                    previous=WearStatus.WORN if period.worn else WearStatus.NOT_WORN,
+                    previous_at=period.start,
+                    confidence=Confidence.HIGH if off.slots >= 2 * min_slots else Confidence.MEDIUM,
+                    source=ACTIVITY,
+                )
+            )
+        if period is None or period.worn != run.worn:
+            period = run
+
+    activity_through = runs[-1].end if runs else None
+    newer = [t for t in samples if activity_through is not None and t > activity_through]
+    if period is not None and not period.worn and newer:
+        found.append(
+            Change(WearStatus.WORN, newer[0], WearStatus.NOT_WORN, period.start, Confidence.MEDIUM, HEART_RATE)
+        )
+    return found
 
 
 def _latest(*values: datetime | None) -> datetime | None:
