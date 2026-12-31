@@ -19,3 +19,6 @@ dist/
 htmlcov/
 .mypy_cache/
 .ruff_cache/
+# Production Helm overrides are kept locally; deploy.bat reads them from here.
+values.prod.yaml
+values.prod.yml
