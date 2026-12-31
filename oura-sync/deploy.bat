@@ -1,47 +1,24 @@
 @echo off
-REM Generate a unique tag using timestamp and git commit hash
-for /f "tokens=*" %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set TAG=%%I
-
-REM Get git commit hash (short version)
-for /f %%i in ('git rev-parse --short HEAD 2^>nul') do set COMMIT=%%i
-if defined COMMIT (
-    set TAG=%TAG%-%COMMIT%
-) else (
-    echo Warning: Not a git repository, using timestamp only for tag
-)
-
-REM config.json carries the production settings and secrets, and is baked
-REM into the image. It is gitignored; CI/CD supplies it, and locally it is
-REM your own copy built from config.example.json.
-if not exist config.json (
-    echo config.json is missing. Create it from config.example.json -- see README.md, Configuration.
+if "%ADO_PAT%"=="" (
+    echo ADO_PAT environment variable is not set
     exit /b 1
 )
 
-REM `framework` installs from the private py-packages feed. The token is read
-REM from the environment and handed to the build as a BuildKit secret, so it
-REM is never written into the image or this file.
-if not defined ARTIFACT_FEED_TOKEN (
-    echo ARTIFACT_FEED_TOKEN is not set. Set it to a py-packages feed PAT and rerun.
-    exit /b 1
-)
+set IMAGE=azureks.azurecr.io/oura/oura-sync
 
-echo Building with tag: %TAG%
+for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set TAG=%%i
+for /f %%i in ('git rev-parse --short HEAD') do set TAG=%TAG%-%%i
 
-set DOCKER_BUILDKIT=1
-docker build --secret id=artifact_feed_token,env=ARTIFACT_FEED_TOKEN -t azureks.azurecr.io/oura/oura-sync:%TAG% -t azureks.azurecr.io/oura/oura-sync:latest -f Dockerfile .
+docker build --secret id=artifact_feed_token,env=ADO_PAT -t %IMAGE%:%TAG% -t %IMAGE%:latest .
 if errorlevel 1 exit /b 1
 
-echo Pushing tagged image: %TAG%
-docker push azureks.azurecr.io/oura/oura-sync:%TAG%
+docker push %IMAGE%:%TAG%
 if errorlevel 1 exit /b 1
 
-echo Pushing latest tag
-docker push azureks.azurecr.io/oura/oura-sync:latest
+docker push %IMAGE%:latest
 if errorlevel 1 exit /b 1
 
-echo Deploying with Helm using tag: %TAG%
-helm upgrade oura-sync ./helm/oura-sync -f values.prod.yaml --set image.repository=azureks.azurecr.io/oura/oura-sync --set image.tag=%TAG% --install -n oura
+helm upgrade oura-sync ./helm/oura-sync -f values.prod.yaml --set image.tag=%TAG% --install -n oura
 if errorlevel 1 exit /b 1
 
-echo Deployment completed successfully with tag: %TAG%
+echo Deployed %IMAGE%:%TAG%
